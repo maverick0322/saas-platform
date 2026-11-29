@@ -65,6 +65,8 @@ internal static class ProvisioningAdministrativeErrorCatalog
                 "Clinical preparation is temporarily unavailable and is scheduled for retry.",
             "CLINICAL_KEY_RECOVERY_REQUIRED" =>
                 "Durable Clinical encryption key fingerprint exists, but the key is missing from Kubernetes and requires original key recovery.",
+            "CLINICAL_KEY_BACKUP_REQUIRED" =>
+                "Accredited Clinical encryption key backup evidence is required before Clinical preparation can invoke the Clinical service and requires administrative verification.",
             "CLINICAL_KEY_RECONCILIATION_REQUIRED" =>
                 "Clinical encryption key state between Platform and Kubernetes requires manual reconciliation.",
             "CLINICAL_KEY_FINGERPRINT_MISMATCH" or "CLINICAL_KEY_SECRET_MISSING"

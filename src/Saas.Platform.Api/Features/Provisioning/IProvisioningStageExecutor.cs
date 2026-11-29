@@ -35,7 +35,8 @@ public enum ProvisioningStageOutcomeKind
     TransientFailure = 3,
     TerminalFailure = 4,
     UncertainTimeout = 5,
-    AdapterNotConfigured = 6
+    AdapterNotConfigured = 6,
+    BackupEvidenceRequired = 7
 }
 
 public sealed record ProvisioningStageResult(

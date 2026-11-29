@@ -110,10 +110,14 @@ public sealed class ServicePreparationContractTests
             ct);
 
         var options = CreateClinicalOptions(server.Address, pki.CaCertPath);
+        using var backupDir = new TemporaryBackupEvidenceDir(options);
+        backupDir.WriteValidReceipt(tenantId, operationId, 1u, fingerprint);
+
+        var backupValidator = new ClinicalKeyBackupEvidenceValidator(options);
         var keyClient = new SingleKeySecretClient(options, tenantId, ClinicalEncryptionKeyFingerprint.EncodeCanonicalBase64(rawKey));
         var provisioner = new ClinicalEncryptionKeyProvisioner(keyClient, NullLogger<ClinicalEncryptionKeyProvisioner>.Instance);
         using var grpcClient = new GrpcClinicalProvisioningClient(options, TimeProvider.System, NullLogger<GrpcClinicalProvisioningClient>.Instance);
-        var handler = new ClinicalPreparationStageHandler(provisioner, grpcClient, options, NullLogger<ClinicalPreparationStageHandler>.Instance);
+        var handler = new ClinicalPreparationStageHandler(provisioner, backupValidator, grpcClient, options, NullLogger<ClinicalPreparationStageHandler>.Instance);
 
         var context = CreateContext(ProvisioningStage.ClinicalPreparation, tenantId, operationId, requestId, infraRef, 1u, fingerprint);
 
@@ -176,8 +180,9 @@ public sealed class ServicePreparationContractTests
         // 6. Untrusted CA certificate must fail closed with TLS terminal error
         using var wrongPki = CreateTestPki("localhost");
         var wrongCaOptions = CreateClinicalOptions(server.Address, wrongPki.CaCertPath);
+        wrongCaOptions.BackupEvidenceDirectory = options.BackupEvidenceDirectory;
         using var wrongCaClient = new GrpcClinicalProvisioningClient(wrongCaOptions, TimeProvider.System, NullLogger<GrpcClinicalProvisioningClient>.Instance);
-        var wrongCaHandler = new ClinicalPreparationStageHandler(provisioner, wrongCaClient, wrongCaOptions, NullLogger<ClinicalPreparationStageHandler>.Instance);
+        var wrongCaHandler = new ClinicalPreparationStageHandler(provisioner, new ClinicalKeyBackupEvidenceValidator(wrongCaOptions), wrongCaClient, wrongCaOptions, NullLogger<ClinicalPreparationStageHandler>.Instance);
         var tlsFailResult = await wrongCaHandler.ExecuteAsync(context, ct);
         Assert.Equal(ProvisioningStageOutcomeKind.TerminalFailure, tlsFailResult.Outcome);
         Assert.Equal("CLINICAL_TLS_VALIDATION_FAILED", tlsFailResult.ErrorCode);
@@ -497,8 +502,46 @@ public sealed class ServicePreparationContractTests
             InternalServiceKey = SharedServiceKey,
             ServerCaCertificatePath = caCertPath,
             DeadlineSeconds = 60,
+            BackupEvidenceDirectory = "/tmp/synthetic-unused",
             EncryptionKeySecret = new ServiceDistributionSecretOptions { Namespace = "saas-vital", Name = "clinical-keys" }
         };
+
+    private sealed class TemporaryBackupEvidenceDir : IDisposable
+    {
+        private readonly string _path;
+
+        public TemporaryBackupEvidenceDir(ClinicalPreparationOptions options)
+        {
+            _path = Path.Combine(Path.GetTempPath(), $"plat-h04-contract-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(_path);
+            options.BackupEvidenceDirectory = _path;
+        }
+
+        public void WriteValidReceipt(Guid tenantId, Guid operationId, uint keyVersion, byte[] fingerprint)
+        {
+            var filePath = Path.Combine(_path, ClinicalKeyBackupEvidenceValidator.BuildEvidenceFileName(tenantId, keyVersion));
+            var json = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                schemaVersion = 1,
+                tenantId = tenantId.ToString("D"),
+                operationId = operationId.ToString("D"),
+                keyVersion,
+                keyFingerprint = Convert.ToHexStringLower(fingerprint),
+                backupId = $"bkp-{tenantId:N}-v{keyVersion}",
+                encryptedArtifactSha256 = new string('a', 64),
+                restorationVerifiedAtUtc = "2026-11-29T12:00:00Z"
+            });
+            File.WriteAllText(filePath, json);
+        }
+
+        public void Dispose()
+        {
+            if (Directory.Exists(_path))
+            {
+                Directory.Delete(_path, recursive: true);
+            }
+        }
+    }
 
     private static ProvisioningStageContext CreateContext(
         ProvisioningStage stage,
