@@ -1,3 +1,5 @@
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using Grpc.Core;
@@ -19,7 +21,8 @@ internal sealed record GrpcProvisioningCallResult<TResponse>(
 
 /// <summary>
 /// Clasifica respuestas de error gRPC en <see cref="ProvisioningStageOutcomeKind"/>
-/// distinguiendo fallos transitorios, resultados inciertos por timeout, cancelación y fallos terminales (PLAT-05C).
+/// distinguiendo fallos TLS/configuración/validación (terminales), resultados externos inciertos
+/// (<see cref="ProvisioningStageOutcomeKind.UncertainTimeout"/>) y fallos transitorios inequívocos (PLAT-05C).
 /// Nunca asume transitoriedad automática para excepciones desconocidas ni registra mensajes crudos.
 /// </summary>
 internal static class GrpcProvisioningErrorClassifier
@@ -77,20 +80,34 @@ internal static class GrpcProvisioningErrorClassifier
         catch (HttpRequestException ex)
         {
             var isTls = IsTlsOrTransportSecurityException(ex);
+            var isIndeterminate = !isTls && IsIndeterminateDisconnect(ex);
             logger.LogWarning(
-                "{ServicePrefix} gRPC transport failed ({ExceptionType}, IsTls={IsTls}).",
+                "{ServicePrefix} gRPC transport failed ({ExceptionType}, IsTls={IsTls}, IsIndeterminate={IsIndeterminate}).",
                 servicePrefix,
                 ex.GetType().Name,
-                isTls);
-            return GrpcProvisioningCallResult<TResponse>.Failed(isTls
-                ? new ProvisioningStageResult(
+                isTls,
+                isIndeterminate);
+
+            if (isTls)
+            {
+                return GrpcProvisioningCallResult<TResponse>.Failed(new ProvisioningStageResult(
                     ProvisioningStageOutcomeKind.TerminalFailure,
                     ErrorCode: $"{servicePrefix}_TLS_VALIDATION_FAILED",
-                    ErrorSummary: $"{servicePrefix} TLS transport validation failed.")
-                : new ProvisioningStageResult(
-                    ProvisioningStageOutcomeKind.TransientFailure,
-                    ErrorCode: $"{servicePrefix}_UNAVAILABLE",
-                    ErrorSummary: $"{servicePrefix} gRPC endpoint transport is temporarily unavailable."));
+                    ErrorSummary: $"{servicePrefix} TLS transport validation failed."));
+            }
+
+            if (isIndeterminate)
+            {
+                return GrpcProvisioningCallResult<TResponse>.Failed(new ProvisioningStageResult(
+                    ProvisioningStageOutcomeKind.UncertainTimeout,
+                    ErrorCode: $"{servicePrefix}_TRANSPORT_UNCERTAIN",
+                    ErrorSummary: $"{servicePrefix} gRPC transport disconnected with indeterminate outcome; verification required."));
+            }
+
+            return GrpcProvisioningCallResult<TResponse>.Failed(new ProvisioningStageResult(
+                ProvisioningStageOutcomeKind.TransientFailure,
+                ErrorCode: $"{servicePrefix}_UNAVAILABLE",
+                ErrorSummary: $"{servicePrefix} gRPC endpoint transport is temporarily unavailable."));
         }
         catch (InvalidOperationException ex)
         {
@@ -115,6 +132,7 @@ internal static class GrpcProvisioningErrorClassifier
                 ErrorSummary: $"{servicePrefix} gRPC call encountered an unexpected non-retryable error."));
         }
     }
+
     public static ProvisioningStageResult ClassifyRpcException(
         RpcException exception,
         string servicePrefix,
@@ -125,6 +143,26 @@ internal static class GrpcProvisioningErrorClassifier
         if (exception.StatusCode == StatusCode.Cancelled && callerCancellationToken.IsCancellationRequested)
         {
             throw new OperationCanceledException("Provisioning gRPC call was cancelled by caller or lease loss.", exception, callerCancellationToken);
+        }
+
+        // Detectar errores TLS encapsulados antes de clasificar estados gRPC (incluyendo Unavailable).
+        if (IsTlsOrTransportSecurityException(exception.Status.DebugException)
+            || IsTlsOrTransportSecurityException(exception.InnerException))
+        {
+            return new ProvisioningStageResult(
+                ProvisioningStageOutcomeKind.TerminalFailure,
+                ErrorCode: $"{servicePrefix}_TLS_VALIDATION_FAILED",
+                ErrorSummary: $"{servicePrefix} TLS server validation failed.");
+        }
+
+        if (exception.StatusCode == StatusCode.Unavailable
+            && (IsIndeterminateDisconnect(exception.Status.DebugException)
+                || IsIndeterminateDisconnect(exception.InnerException)))
+        {
+            return new ProvisioningStageResult(
+                ProvisioningStageOutcomeKind.UncertainTimeout,
+                ErrorCode: $"{servicePrefix}_DISCONNECT_UNCERTAIN",
+                ErrorSummary: $"{servicePrefix} gRPC connection disconnected with indeterminate outcome; verification required.");
         }
 
         return exception.StatusCode switch
@@ -138,6 +176,16 @@ internal static class GrpcProvisioningErrorClassifier
                 ProvisioningStageOutcomeKind.UncertainTimeout,
                 ErrorCode: $"{servicePrefix}_TIMEOUT_UNCERTAIN",
                 ErrorSummary: $"{servicePrefix} gRPC call exceeded deadline; state verification required on retry."),
+
+            StatusCode.Internal => new ProvisioningStageResult(
+                ProvisioningStageOutcomeKind.UncertainTimeout,
+                ErrorCode: $"{servicePrefix}_INTERNAL_UNCERTAIN",
+                ErrorSummary: $"{servicePrefix} gRPC call ended with Internal status; external outcome is uncertain and requires verification."),
+
+            StatusCode.Unknown => new ProvisioningStageResult(
+                ProvisioningStageOutcomeKind.UncertainTimeout,
+                ErrorCode: $"{servicePrefix}_UNKNOWN_UNCERTAIN",
+                ErrorSummary: $"{servicePrefix} gRPC call ended with Unknown status; external outcome is uncertain and requires verification."),
 
             StatusCode.Unavailable => new ProvisioningStageResult(
                 ProvisioningStageOutcomeKind.TransientFailure,
@@ -183,12 +231,6 @@ internal static class GrpcProvisioningErrorClassifier
                     : "CLINICAL_ALREADY_EXISTS",
                 ErrorSummary: $"{servicePrefix} reported an already existing conflicting resource."),
 
-            StatusCode.Internal or StatusCode.Unknown when IsTlsOrTransportSecurityException(exception.Status.DebugException) =>
-                new ProvisioningStageResult(
-                    ProvisioningStageOutcomeKind.TerminalFailure,
-                    ErrorCode: $"{servicePrefix}_TLS_VALIDATION_FAILED",
-                    ErrorSummary: $"{servicePrefix} TLS server validation failed."),
-
             _ => new ProvisioningStageResult(
                 ProvisioningStageOutcomeKind.TerminalFailure,
                 ErrorCode: $"{servicePrefix}_GRPC_REJECTED",
@@ -197,11 +239,36 @@ internal static class GrpcProvisioningErrorClassifier
     }
 
     public static bool IsTlsOrTransportSecurityException(Exception? exception)
+        => MatchesExceptionGraph(
+            exception,
+            static current => current is AuthenticationException or CryptographicException);
+
+    public static bool IsIndeterminateDisconnect(Exception? exception)
+        => MatchesExceptionGraph(
+            exception,
+            static current => current switch
+            {
+                IOException or TimeoutException => true,
+                HttpRequestException httpEx => httpEx.HttpRequestError is
+                    HttpRequestError.ResponseEnded or
+                    HttpRequestError.HttpProtocolError or
+                    HttpRequestError.ProxyTunnelError,
+                SocketException socketEx => socketEx.SocketErrorCode is
+                    SocketError.ConnectionReset or
+                    SocketError.ConnectionAborted or
+                    SocketError.Shutdown or
+                    SocketError.TimedOut or
+                    SocketError.Disconnecting or
+                    SocketError.OperationAborted,
+                _ => false
+            });
+
+    private static bool MatchesExceptionGraph(Exception? exception, Func<Exception, bool> predicate)
     {
         var current = exception;
         while (current is not null)
         {
-            if (current is AuthenticationException or CryptographicException)
+            if (predicate(current))
             {
                 return true;
             }
@@ -210,7 +277,7 @@ internal static class GrpcProvisioningErrorClassifier
             {
                 foreach (var inner in aggregate.InnerExceptions)
                 {
-                    if (IsTlsOrTransportSecurityException(inner))
+                    if (MatchesExceptionGraph(inner, predicate))
                     {
                         return true;
                     }

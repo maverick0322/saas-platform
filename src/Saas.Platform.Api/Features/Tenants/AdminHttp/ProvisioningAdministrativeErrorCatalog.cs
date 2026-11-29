@@ -26,8 +26,10 @@ internal static class ProvisioningAdministrativeErrorCatalog
                 "Identity reported an existing clinic administrator conflict and requires administrative review.",
             "EMAIL_DELIVERY_FAILED" =>
                 "Identity could not deliver the initial administrator credentials and will require retry or verification.",
-            "IDENTITY_TIMEOUT" or "IDENTITY_TIMEOUT_UNCERTAIN" or "IDENTITY_CALL_CANCELLED_UNCERTAIN" =>
-                "Identity provisioning timed out or was cancelled before confirmation and requires verification.",
+            "IDENTITY_TIMEOUT" or "IDENTITY_TIMEOUT_UNCERTAIN" or "IDENTITY_CALL_CANCELLED_UNCERTAIN"
+                or "IDENTITY_INTERNAL_UNCERTAIN" or "IDENTITY_UNKNOWN_UNCERTAIN"
+                or "IDENTITY_DISCONNECT_UNCERTAIN" or "IDENTITY_TRANSPORT_UNCERTAIN" =>
+                "Identity provisioning timed out or ended with an indeterminate outcome and requires verification.",
             "IDENTITY_UNAVAILABLE" or "IDENTITY_ABORTED" or "IDENTITY_RESOURCE_EXHAUSTED" =>
                 "Identity is temporarily unavailable to complete initial administrator provisioning.",
             "IDENTITY_INVALID_ARGUMENT" or "IDENTITY_UNAUTHENTICATED" or "IDENTITY_PERMISSION_DENIED"
@@ -54,8 +56,10 @@ internal static class ProvisioningAdministrativeErrorCatalog
                 or "PG_UNEXPECTED_VERIFICATION_ERROR" =>
                 "Dedicated database provisioning stopped due to a Kubernetes, TLS, or PostgreSQL validation error and requires administrative review.",
             "CLINICAL_KEY_DISTRIBUTION_TIMEOUT_UNCERTAIN" or "CLINICAL_KEY_K8S_TIMEOUT_UNCERTAIN"
-                or "CLINICAL_TIMEOUT_UNCERTAIN" or "CLINICAL_CALL_CANCELLED_UNCERTAIN" =>
-                "Clinical preparation timed out before confirmation and requires state verification on retry.",
+                or "CLINICAL_TIMEOUT_UNCERTAIN" or "CLINICAL_CALL_CANCELLED_UNCERTAIN"
+                or "CLINICAL_INTERNAL_UNCERTAIN" or "CLINICAL_UNKNOWN_UNCERTAIN"
+                or "CLINICAL_DISCONNECT_UNCERTAIN" or "CLINICAL_TRANSPORT_UNCERTAIN" =>
+                "Clinical preparation timed out or ended with an indeterminate outcome and requires state verification on retry.",
             "CLINICAL_KEY_K8S_UNAVAILABLE" or "CLINICAL_KEY_CONCURRENCY_EXHAUSTED"
                 or "CLINICAL_UNAVAILABLE" or "CLINICAL_ABORTED" or "CLINICAL_RESOURCE_EXHAUSTED" =>
                 "Clinical preparation is temporarily unavailable and is scheduled for retry.",

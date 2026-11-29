@@ -1,4 +1,8 @@
 using System.Net;
+using System.Net.Http;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Google.Protobuf;
@@ -26,7 +30,7 @@ public sealed class ServicePreparationContractTests
     private const string SharedServiceKey = "SyntheticInternalGrpcKey2026!";
 
     [Fact]
-    public void Options_RejectPlaintextTransportForClinicalAndRequireExplicitOptInForIdentity()
+    public void Options_RejectPlaintextTransportUnconditionallyForClinicalAndIdentity()
     {
         var cnpg = new CloudNativePgOptions();
 
@@ -39,23 +43,24 @@ public sealed class ServicePreparationContractTests
         };
         Assert.Throws<InvalidOperationException>(() => insecureClinical.Validate(cnpg));
 
-        var insecureIdentityWithoutOptIn = new IdentityPreparationOptions
+        var insecureIdentity = new IdentityPreparationOptions
         {
             Enabled = true,
             GrpcAddress = "http://identity-api:8082",
-            InternalServiceKey = SharedServiceKey,
-            AllowCleartextHttp2 = false
+            InternalServiceKey = SharedServiceKey
         };
-        Assert.Throws<InvalidOperationException>(() => insecureIdentityWithoutOptIn.Validate());
+        Assert.Throws<InvalidOperationException>(() => insecureIdentity.Validate());
 
-        var identityWithOptIn = new IdentityPreparationOptions
+        Assert.Throws<InvalidOperationException>(() =>
+            GrpcTlsChannelFactory.CreateChannel("http://identity-api:8082", null, NullLogger.Instance));
+
+        var validTlsIdentity = new IdentityPreparationOptions
         {
             Enabled = true,
-            GrpcAddress = "http://identity-api:8082",
-            InternalServiceKey = SharedServiceKey,
-            AllowCleartextHttp2 = true
+            GrpcAddress = "https://identity-api:8082",
+            InternalServiceKey = SharedServiceKey
         };
-        identityWithOptIn.Validate();
+        validTlsIdentity.Validate();
 
         // API host must never register provisioning stage adapters.
         using var apiApp = PlatformHostFactory.CreateApiApplication(
@@ -280,13 +285,15 @@ public sealed class ServicePreparationContractTests
     [InlineData(StatusCode.ResourceExhausted, ProvisioningStageOutcomeKind.TransientFailure, "CLINICAL_RESOURCE_EXHAUSTED")]
     [InlineData(StatusCode.DeadlineExceeded, ProvisioningStageOutcomeKind.UncertainTimeout, "CLINICAL_TIMEOUT_UNCERTAIN")]
     [InlineData(StatusCode.Cancelled, ProvisioningStageOutcomeKind.UncertainTimeout, "CLINICAL_CALL_CANCELLED_UNCERTAIN")]
+    [InlineData(StatusCode.Internal, ProvisioningStageOutcomeKind.UncertainTimeout, "CLINICAL_INTERNAL_UNCERTAIN")]
+    [InlineData(StatusCode.Unknown, ProvisioningStageOutcomeKind.UncertainTimeout, "CLINICAL_UNKNOWN_UNCERTAIN")]
     [InlineData(StatusCode.InvalidArgument, ProvisioningStageOutcomeKind.TerminalFailure, "CLINICAL_INVALID_ARGUMENT")]
     [InlineData(StatusCode.Unauthenticated, ProvisioningStageOutcomeKind.TerminalFailure, "CLINICAL_UNAUTHENTICATED")]
     [InlineData(StatusCode.PermissionDenied, ProvisioningStageOutcomeKind.TerminalFailure, "CLINICAL_PERMISSION_DENIED")]
     [InlineData(StatusCode.FailedPrecondition, ProvisioningStageOutcomeKind.TerminalFailure, "CLINICAL_FAILED_PRECONDITION")]
     [InlineData(StatusCode.AlreadyExists, ProvisioningStageOutcomeKind.TerminalFailure, "CLINICAL_ALREADY_EXISTS")]
     [InlineData(StatusCode.Unimplemented, ProvisioningStageOutcomeKind.TerminalFailure, "CLINICAL_GRPC_REJECTED")]
-    public void GrpcErrorClassifier_MapsAllStatusCodesWithoutDefaultingUnknownToTransient(
+    public void GrpcErrorClassifier_MapsAllStatusCodesIncludingUncertainInternalAndUnknown(
         StatusCode statusCode,
         ProvisioningStageOutcomeKind expectedOutcome,
         string expectedCode)
@@ -296,6 +303,167 @@ public sealed class ServicePreparationContractTests
 
         Assert.Equal(expectedOutcome, result.Outcome);
         Assert.Equal(expectedCode, result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task GrpcErrorClassifier_DetectsEncapsulatedTlsFailuresAndIndeterminateDisconnects()
+    {
+        var tlsInUnavailableDebug = new RpcException(
+            new Status(StatusCode.Unavailable, "TLS handshake failed", new AuthenticationException("Untrusted root")));
+        var tlsDebugResult = GrpcProvisioningErrorClassifier.ClassifyRpcException(
+            tlsInUnavailableDebug,
+            "CLINICAL",
+            CancellationToken.None);
+        Assert.Equal(ProvisioningStageOutcomeKind.TerminalFailure, tlsDebugResult.Outcome);
+        Assert.Equal("CLINICAL_TLS_VALIDATION_FAILED", tlsDebugResult.ErrorCode);
+
+        var tlsInUnavailableInner = new RpcException(
+            new Status(
+                StatusCode.Unavailable,
+                "transport error",
+                new HttpRequestException("TLS failed", new CryptographicException("Bad certificate"))));
+        var tlsInnerResult = GrpcProvisioningErrorClassifier.ClassifyRpcException(
+            tlsInUnavailableInner,
+            "IDENTITY",
+            CancellationToken.None);
+        Assert.Equal(ProvisioningStageOutcomeKind.TerminalFailure, tlsInnerResult.Outcome);
+        Assert.Equal("IDENTITY_TLS_VALIDATION_FAILED", tlsInnerResult.ErrorCode);
+
+        var indeterminateInUnavailable = new RpcException(
+            new Status(
+                StatusCode.Unavailable,
+                "connection ended",
+                new HttpRequestException(HttpRequestError.ResponseEnded, "Response ended prematurely")));
+        var disconnectResult = GrpcProvisioningErrorClassifier.ClassifyRpcException(
+            indeterminateInUnavailable,
+            "CLINICAL",
+            CancellationToken.None);
+        Assert.Equal(ProvisioningStageOutcomeKind.UncertainTimeout, disconnectResult.Outcome);
+        Assert.Equal("CLINICAL_DISCONNECT_UNCERTAIN", disconnectResult.ErrorCode);
+
+        var ioInUnavailable = new RpcException(
+            new Status(StatusCode.Unavailable, "stream reset", new IOException("The response ended prematurely.")));
+        var ioResult = GrpcProvisioningErrorClassifier.ClassifyRpcException(
+            ioInUnavailable,
+            "IDENTITY",
+            CancellationToken.None);
+        Assert.Equal(ProvisioningStageOutcomeKind.UncertainTimeout, ioResult.Outcome);
+        Assert.Equal("IDENTITY_DISCONNECT_UNCERTAIN", ioResult.ErrorCode);
+
+        var responseEndedCall = await GrpcProvisioningErrorClassifier.ExecuteGrpcCallAsync<EnsureClinicalTenantReadyResponse>(
+            (_, _, _) => throw new HttpRequestException(HttpRequestError.ResponseEnded, "premature end"),
+            SharedServiceKey,
+            DateTime.UtcNow.AddSeconds(10),
+            "CLINICAL",
+            NullLogger.Instance,
+            CancellationToken.None);
+        Assert.Equal(ProvisioningStageOutcomeKind.UncertainTimeout, responseEndedCall.Failure!.Outcome);
+        Assert.Equal("CLINICAL_TRANSPORT_UNCERTAIN", responseEndedCall.Failure.ErrorCode);
+
+        var connectionRefusedCall = await GrpcProvisioningErrorClassifier.ExecuteGrpcCallAsync<EnsureClinicalTenantReadyResponse>(
+            (_, _, _) => throw new HttpRequestException(HttpRequestError.ConnectionError, "connection refused"),
+            SharedServiceKey,
+            DateTime.UtcNow.AddSeconds(10),
+            "CLINICAL",
+            NullLogger.Instance,
+            CancellationToken.None);
+        Assert.Equal(ProvisioningStageOutcomeKind.TransientFailure, connectionRefusedCall.Failure!.Outcome);
+        Assert.Equal("CLINICAL_UNAVAILABLE", connectionRefusedCall.Failure.ErrorCode);
+    }
+
+    [Fact]
+    public async Task TlsValidation_RejectsIncompatibleEkuWrongHostnameAndPreservesCallerOwnedCertificate()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string clientAuthOnlyEku = "1.3.6.1.5.5.7.3.2";
+        const string serverAuthEku = "1.3.6.1.5.5.7.3.1";
+
+        using var wrongEkuPki = CreateTestPki("localhost", clientAuthOnlyEku);
+        using var wrongHostPki = CreateTestPki("wrong-host.internal", serverAuthEku);
+
+        var roots = GrpcTlsChannelFactory.LoadCaCertificates(wrongEkuPki.CaCertPath, NullLogger.Instance);
+        Assert.False(GrpcTlsChannelFactory.ValidateServerCertificate(
+            wrongEkuPki.ServerCertWithKey,
+            chain: null,
+            SslPolicyErrors.None,
+            roots,
+            "localhost"));
+
+        // Ensure ValidateServerCertificate did NOT dispose the runtime/caller-owned X509Certificate2.
+        Assert.NotEqual(IntPtr.Zero, wrongEkuPki.ServerCertWithKey.Handle);
+        Assert.False(string.IsNullOrEmpty(wrongEkuPki.ServerCertWithKey.Thumbprint));
+
+        var wrongHostRoots = GrpcTlsChannelFactory.LoadCaCertificates(wrongHostPki.CaCertPath, NullLogger.Instance);
+        Assert.False(GrpcTlsChannelFactory.ValidateServerCertificate(
+            wrongHostPki.ServerCertWithKey,
+            chain: null,
+            SslPolicyErrors.None,
+            wrongHostRoots,
+            "localhost"));
+
+        // Verify over-the-wire TLS handshake rejection when server presents ClientAuth-only EKU certificate.
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serverAcceptTask = Task.Run(async () =>
+        {
+            using var tcpClient = await listener.AcceptTcpClientAsync(ct);
+            await using var sslStream = new SslStream(tcpClient.GetStream(), leaveInnerStreamOpen: false);
+            try
+            {
+                await sslStream.AuthenticateAsServerAsync(
+                    new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = wrongEkuPki.ServerCertWithKey,
+                        ClientCertificateRequired = false
+                    },
+                    ct);
+            }
+            catch (Exception ex) when (ex is IOException or AuthenticationException)
+            {
+                // Expected when client aborts TLS handshake due to incompatible server EKU.
+            }
+        }, ct);
+
+        var wrongEkuOptions = CreateClinicalOptions($"https://localhost:{port}", wrongEkuPki.CaCertPath);
+        using var wrongEkuClient = new GrpcClinicalProvisioningClient(wrongEkuOptions, TimeProvider.System, NullLogger<GrpcClinicalProvisioningClient>.Instance);
+        var ekuCallResult = await wrongEkuClient.EnsureClinicalTenantReadyAsync(new EnsureClinicalTenantReadyRequest
+        {
+            TenantId = Guid.NewGuid().ToString("D"),
+            OperationId = Guid.NewGuid().ToString("D"),
+            ProvisioningRequestId = "req-eku-test",
+            InfrastructureResourceRef = "saas-tenant-databases/pg-test@uid",
+            EncryptionKeyVersion = 1u,
+            EncryptionKeyFingerprint = ByteString.CopyFrom(new byte[32])
+        }, ct);
+
+        await serverAcceptTask;
+
+        Assert.False(ekuCallResult.Succeeded);
+        Assert.Equal(ProvisioningStageOutcomeKind.TerminalFailure, ekuCallResult.Failure!.Outcome);
+        Assert.Equal("CLINICAL_TLS_VALIDATION_FAILED", ekuCallResult.Failure.ErrorCode);
+
+        // Verify over-the-wire TLS handshake rejection against Kestrel when server certificate has wrong hostname.
+        await using var wrongHostServer = await StartClinicalGrpcTlsServerAsync(
+            wrongHostPki.ServerCertWithKey,
+            (_, _) => throw new InvalidOperationException("Handshake must fail before reaching service."),
+            ct);
+        var wrongHostUri = new Uri(wrongHostServer.Address);
+        var wrongHostOptions = CreateClinicalOptions($"https://localhost:{wrongHostUri.Port}", wrongHostPki.CaCertPath);
+        using var wrongHostClient = new GrpcClinicalProvisioningClient(wrongHostOptions, TimeProvider.System, NullLogger<GrpcClinicalProvisioningClient>.Instance);
+        var wrongHostCallResult = await wrongHostClient.EnsureClinicalTenantReadyAsync(new EnsureClinicalTenantReadyRequest
+        {
+            TenantId = Guid.NewGuid().ToString("D"),
+            OperationId = Guid.NewGuid().ToString("D"),
+            ProvisioningRequestId = "req-host-test",
+            InfrastructureResourceRef = "saas-tenant-databases/pg-test@uid",
+            EncryptionKeyVersion = 1u,
+            EncryptionKeyFingerprint = ByteString.CopyFrom(new byte[32])
+        }, ct);
+
+        Assert.False(wrongHostCallResult.Succeeded);
+        Assert.Equal(ProvisioningStageOutcomeKind.TerminalFailure, wrongHostCallResult.Failure!.Outcome);
+        Assert.Equal("CLINICAL_TLS_VALIDATION_FAILED", wrongHostCallResult.Failure.ErrorCode);
     }
 
     [Fact]
@@ -358,7 +526,7 @@ public sealed class ServicePreparationContractTests
             ClinicalEncryptionKeyVersion: keyVersion,
             ClinicalEncryptionKeyFingerprint: fingerprint);
 
-    private static TestPkiBundle CreateTestPki(string sanDnsHost)
+    private static TestPkiBundle CreateTestPki(string sanDnsHost, string ekuOid = "1.3.6.1.5.5.7.3.1")
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"plat05c-grpc-pki-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
@@ -376,10 +544,14 @@ public sealed class ServicePreparationContractTests
         var serverReq = new CertificateRequest($"CN={sanDnsHost}", serverRsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         serverReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
         serverReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
-        serverReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid("1.3.6.1.5.5.7.3.1")], false));
+        serverReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid(ekuOid)], false));
         var san = new SubjectAlternativeNameBuilder();
         san.AddDnsName(sanDnsHost);
-        san.AddIpAddress(IPAddress.Loopback);
+        if (string.Equals(sanDnsHost, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            san.AddIpAddress(IPAddress.Loopback);
+        }
+
         serverReq.CertificateExtensions.Add(san.Build());
 
         var serial = BitConverter.GetBytes(Random.Shared.NextInt64(1, long.MaxValue));

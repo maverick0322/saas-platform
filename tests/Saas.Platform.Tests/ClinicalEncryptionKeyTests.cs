@@ -10,26 +10,32 @@ namespace Saas.Platform.Tests;
 public sealed class ClinicalEncryptionKeyTests
 {
     private const string VectorBase64Key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
-    private static readonly Guid VectorTenant1 = Guid.Parse("00112233-4455-6677-8899-aabbccddeeff");
-    private static readonly Guid VectorTenant3 = Guid.Parse("00112233-4455-6677-8899-aabbccddee00");
+    private const string Vector1ExpectedHex = "ae5c31a063aeeea57c537cced8ff3479387b4ec4b3d5817de98eb824302801ca";
+    private const string Vector2ExpectedHex = "6130745332d72ddec5298c8e52226061296418c5f2bdc5d49fa7367f6bbf4aaa";
+    private const string Vector3ExpectedHex = "5da82a091326621ec743a4d86340abe32cf430b0045b999cf292c841f3855293";
+    private static readonly Guid VectorTenant1 = Guid.Parse("10000000-0000-7000-8000-000000000001");
+    private static readonly Guid VectorTenant3 = Guid.Parse("20000000-0000-7000-8000-000000000002");
 
     [Theory]
-    [InlineData("00112233-4455-6677-8899-aabbccddeeff", 1u, "4ecb9fba8caf77ba90237fd69734ac22ad104202fd965adab3abc8afeae1b027")]
-    [InlineData("00112233-4455-6677-8899-aabbccddeeff", 2u, "2d190fb7728869ccd118372b7f8c125a37d271a573c6b8ea2ba1f7f643f71f6f")]
-    [InlineData("00112233-4455-6677-8899-aabbccddee00", 1u, "816f958506aaab1258edfcbd4de484ede30c192ef5c4ce937f322dd9da48bfd8")]
+    [InlineData("10000000-0000-7000-8000-000000000001", 1u, Vector1ExpectedHex)]
+    [InlineData("20000000-0000-7000-8000-000000000002", 1u, Vector2ExpectedHex)]
+    [InlineData("10000000-0000-7000-8000-000000000001", 2u, Vector3ExpectedHex)]
     public void Fingerprint_MatchesCanonicalTestVectorsExactly(string tenantIdRaw, uint keyVersion, string expectedHex)
     {
-        Assert.True(ClinicalEncryptionKeyFingerprint.TryDecodeCanonicalBase64Key(VectorBase64Key, out var rawKey));
+        var syntheticKey = Enumerable.Range(0, 32).Select(i => (byte)i).ToArray();
+        Assert.Equal(VectorBase64Key, ClinicalEncryptionKeyFingerprint.EncodeCanonicalBase64(syntheticKey));
 
-        var fingerprint = ClinicalEncryptionKeyFingerprint.Compute(Guid.Parse(tenantIdRaw), keyVersion, rawKey);
+        var tenantId = Guid.Parse(tenantIdRaw);
+        var fingerprint = ClinicalEncryptionKeyFingerprint.Compute(tenantId, keyVersion, syntheticKey);
         var actualHex = Convert.ToHexStringLower(fingerprint);
 
         Assert.Equal(32, fingerprint.Length);
         Assert.Equal(expectedHex, actualHex);
 
-        // Verify SHA-256 is computed over the 32 raw bytes and NOT over the Base64 string bytes.
+        // Verify SHA-256 is not computed over Base64 string bytes or little-endian GUID bytes.
         var base64Bytes = Encoding.UTF8.GetBytes(VectorBase64Key);
-        var wrongConcat = Encoding.UTF8.GetBytes($"vital:clinical:tenant-key:v1\0{tenantIdRaw}\0")
+        var wrongConcat = Encoding.UTF8.GetBytes("saas-vital/clinical/key-fingerprint/v1\0")
+            .Concat(tenantId.ToByteArray()) // little-endian .NET default instead of big-endian
             .Concat(BitConverter.GetBytes(keyVersion).Reverse())
             .Concat(base64Bytes)
             .ToArray();

@@ -11,23 +11,17 @@ namespace Saas.Platform.Api.Features.Provisioning;
 /// </summary>
 internal static class GrpcTlsChannelFactory
 {
+    private const string ServerAuthenticationOid = "1.3.6.1.5.5.7.3.1";
+
     public static GrpcChannel CreateChannel(
         string grpcAddress,
         string? serverCaCertificatePath,
-        bool allowCleartextHttp2,
         ILogger logger)
     {
-        if (!Uri.TryCreate(grpcAddress, UriKind.Absolute, out var address))
+        if (!Uri.TryCreate(grpcAddress, UriKind.Absolute, out var address)
+            || !string.Equals(address.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("gRPC address must be a valid absolute URI.");
-        }
-
-        var isHttps = string.Equals(address.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
-        var isHttp = string.Equals(address.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase);
-
-        if (!isHttps && !(isHttp && allowCleartextHttp2))
-        {
-            throw new InvalidOperationException("Insecure HTTP/2 transport is prohibited without explicit configuration.");
+            throw new InvalidOperationException("gRPC address must be a valid https:// URI (plaintext transport is prohibited).");
         }
 
         var handler = new SocketsHttpHandler
@@ -37,7 +31,7 @@ internal static class GrpcTlsChannelFactory
             EnableMultipleHttp2Connections = false
         };
 
-        if (isHttps && !string.IsNullOrWhiteSpace(serverCaCertificatePath))
+        if (!string.IsNullOrWhiteSpace(serverCaCertificatePath))
         {
             var customRoots = LoadCaCertificates(serverCaCertificatePath, logger);
             var expectedHost = address.IdnHost;
@@ -113,26 +107,41 @@ internal static class GrpcTlsChannelFactory
             return false;
         }
 
-        using var cert2 = certificate as X509Certificate2 ?? X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
-        if (!cert2.MatchesHostname(expectedHost, allowWildcards: true, allowCommonName: true))
+        X509Certificate2? ownedCert = null;
+        try
         {
-            return false;
-        }
-
-        using var customChain = new X509Chain();
-        customChain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-        customChain.ChainPolicy.CustomTrustStore.AddRange(customRoots);
-        customChain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-        customChain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
-
-        if (chain is not null)
-        {
-            foreach (var element in chain.ChainElements)
+            var cert2 = certificate as X509Certificate2;
+            if (cert2 is null)
             {
-                customChain.ChainPolicy.ExtraStore.Add(element.Certificate);
+                ownedCert = X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
+                cert2 = ownedCert;
             }
-        }
 
-        return customChain.Build(cert2);
+            if (!cert2.MatchesHostname(expectedHost, allowWildcards: true, allowCommonName: true))
+            {
+                return false;
+            }
+
+            using var customChain = new X509Chain();
+            customChain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            customChain.ChainPolicy.CustomTrustStore.AddRange(customRoots);
+            customChain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            customChain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
+            customChain.ChainPolicy.ApplicationPolicy.Add(new Oid(ServerAuthenticationOid));
+
+            if (chain is not null)
+            {
+                foreach (var element in chain.ChainElements)
+                {
+                    customChain.ChainPolicy.ExtraStore.Add(element.Certificate);
+                }
+            }
+
+            return customChain.Build(cert2);
+        }
+        finally
+        {
+            ownedCert?.Dispose();
+        }
     }
 }

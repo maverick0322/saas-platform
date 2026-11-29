@@ -15,8 +15,10 @@ internal static class ClinicalEncryptionKeyFingerprint
     public const uint InitialKeyVersion = 1u;
     public const string EncryptionKeyPurposeLabelValue = "tenant-encryption-keys";
 
+    private const int UuidByteLength = 16;
+
     private static readonly byte[] DomainPrefixBytes =
-        Encoding.UTF8.GetBytes("vital:clinical:tenant-key:v1");
+        Encoding.UTF8.GetBytes("saas-vital/clinical/key-fingerprint/v1");
 
     public static byte[] GenerateRawKey()
         => RandomNumberGenerator.GetBytes(RawKeyByteLength);
@@ -89,8 +91,7 @@ internal static class ClinicalEncryptionKeyFingerprint
                 nameof(rawKey));
         }
 
-        var tenantBytes = Encoding.UTF8.GetBytes(tenantId.ToString("D").ToLowerInvariant());
-        var totalLength = DomainPrefixBytes.Length + 1 + tenantBytes.Length + 1 + sizeof(uint) + RawKeyByteLength;
+        var totalLength = DomainPrefixBytes.Length + 1 + UuidByteLength + sizeof(uint) + RawKeyByteLength;
         var input = new byte[totalLength];
 
         try
@@ -101,10 +102,13 @@ internal static class ClinicalEncryptionKeyFingerprint
 
             input[offset++] = 0x00;
 
-            tenantBytes.CopyTo(input.AsSpan(offset));
-            offset += tenantBytes.Length;
+            if (!tenantId.TryWriteBytes(input.AsSpan(offset, UuidByteLength), bigEndian: true, out var written)
+                || written != UuidByteLength)
+            {
+                throw new InvalidOperationException("Failed to serialize tenant UUID in big-endian network byte order.");
+            }
 
-            input[offset++] = 0x00;
+            offset += UuidByteLength;
 
             BinaryPrimitives.WriteUInt32BigEndian(input.AsSpan(offset, sizeof(uint)), keyVersion);
             offset += sizeof(uint);

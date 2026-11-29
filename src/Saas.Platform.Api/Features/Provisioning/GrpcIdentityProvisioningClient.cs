@@ -53,7 +53,6 @@ internal sealed class GrpcIdentityProvisioningClient(
             _channel = GrpcTlsChannelFactory.CreateChannel(
                 options.GrpcAddress,
                 options.ServerCaCertificatePath,
-                options.AllowCleartextHttp2,
                 logger);
             _client = new IdentityProvisioningService.IdentityProvisioningServiceClient(_channel);
             return _client;

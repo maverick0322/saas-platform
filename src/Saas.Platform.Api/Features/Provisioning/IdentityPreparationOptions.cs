@@ -18,8 +18,6 @@ public sealed class IdentityPreparationOptions
 
     public string ServerCaCertificatePath { get; set; } = string.Empty;
 
-    public bool AllowCleartextHttp2 { get; set; }
-
     public int DeadlineSeconds { get; set; } = 5;
 
     public TimeSpan Deadline => TimeSpan.FromSeconds(DeadlineSeconds);
@@ -37,19 +35,11 @@ public sealed class IdentityPreparationOptions
             return;
         }
 
-        if (!Uri.TryCreate(GrpcAddress, UriKind.Absolute, out var uri))
+        if (!Uri.TryCreate(GrpcAddress, UriKind.Absolute, out var uri)
+            || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(
-                "IdentityPreparation:GrpcAddress must be a valid absolute URI when enabled.");
-        }
-
-        var isHttps = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
-        var isHttp = string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase);
-
-        if (!isHttps && !(isHttp && AllowCleartextHttp2))
-        {
-            throw new InvalidOperationException(
-                "IdentityPreparation:GrpcAddress must use https:// unless AllowCleartextHttp2=true is explicitly configured for h2c.");
+                "IdentityPreparation:GrpcAddress must be an absolute https:// URI (plaintext transport fallback is prohibited).");
         }
 
         if (string.IsNullOrWhiteSpace(InternalServiceKey)

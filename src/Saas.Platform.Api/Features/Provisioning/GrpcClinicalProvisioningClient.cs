@@ -53,7 +53,6 @@ internal sealed class GrpcClinicalProvisioningClient(
             _channel = GrpcTlsChannelFactory.CreateChannel(
                 options.GrpcAddress,
                 options.ServerCaCertificatePath,
-                allowCleartextHttp2: false,
                 logger);
             _client = new ClinicalProvisioningService.ClinicalProvisioningServiceClient(_channel);
             return _client;
