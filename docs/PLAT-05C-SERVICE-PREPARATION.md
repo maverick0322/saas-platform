@@ -1,9 +1,9 @@
 # PLAT-05C — Preparación efectiva de servicios y aprovisionamiento criptográfico
 
-**Dictamen:** `PLAT05C_IMPLEMENTATION_PASS_WITH_CONDITIONS` *(implementación en `saas-platform` completa y verificada con `220/220` pruebas y `docker build`; la integración en vivo con `Clinical`, `Identity`, `CloudNativePG` y `INFRA-PLAT-05C` corresponde a una fase posterior — nunca se declara `INTEGRATION_PASS`)*  
-**Repositorio:** `maverick0322/saas-platform`  
-**Rama de trabajo:** `feature/plat-05c-service-preparation`  
-**Commit base (`origin/develop`):** `f7b8e5633e0b3ad34f18a9e8754c1e097fa3fb8b`  
+**Dictamen:** `PLAT05C_IMPLEMENTATION_PASS_WITH_CONDITIONS` *(implementación en `saas-platform` completa y verificada con `220/220` pruebas y `docker build`; la integración en vivo con `Clinical`, `Identity`, `CloudNativePG` y `INFRA-PLAT-05C` corresponde a una fase posterior — nunca se declara `INTEGRATION_PASS`)*
+**Repositorio:** `maverick0322/saas-platform`
+**Rama de trabajo:** `feature/plat-05c-service-preparation`
+**Commit base (`origin/develop`):** `f7b8e5633e0b3ad34f18a9e8754c1e097fa3fb8b`
 **Estado de infraestructura viva y Worker:** cero cambios en Kubernetes/K3s, cero despliegues, Worker detenido (`ProvisioningWorker:Enabled = false`), barrera `REAL_ACTIVATION_NOT_ENABLED` intacta (`Tenant = PENDIENTE_ADMIN`, `mayAuthenticate = false`).
 
 ---
