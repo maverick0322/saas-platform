@@ -31,11 +31,13 @@ internal sealed record ServiceDatabaseSqlVerificationResult(
 internal interface IServiceDatabaseSqlVerifier
 {
     Task<ServiceDatabaseSqlVerificationResult> VerifyPreLoginPgHbaEnforcementAsync(
+        Guid tenantId,
         string writeHost,
         int port,
         CancellationToken cancellationToken);
 
     Task<ServiceDatabaseSqlVerificationResult> RevokePublicConnectAndVerifyOwnerSessionAsync(
+        Guid tenantId,
         string writeHost,
         int port,
         ServiceDatabaseTarget target,
@@ -44,6 +46,7 @@ internal interface IServiceDatabaseSqlVerifier
         CancellationToken cancellationToken);
 
     Task<ServiceDatabaseSqlVerificationResult> VerifyPostLoginNegativeMatrixAsync(
+        Guid tenantId,
         string writeHost,
         int port,
         IReadOnlyDictionary<string, string> servicePasswords,

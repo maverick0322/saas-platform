@@ -1,31 +1,40 @@
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
 using Npgsql;
 
 namespace Saas.Platform.Api.Features.Provisioning;
 
 /// <summary>
-/// Implementación Npgsql TLS para aplicar <c>REVOKE CONNECT ... FROM PUBLIC</c> como propietario
-/// de cada base y comprobar en vivo el aislamiento de <c>pg_hba</c> y ACLs sin usar superusuario.
+/// Implementación Npgsql TLS (<c>SslMode=VerifyFull</c> con CA autorizada) para aplicar
+/// <c>REVOKE CONNECT ... FROM PUBLIC</c> como propietario y validar aislamiento de <c>pg_hba</c> y ACLs (PLAT-05B / PC-D08).
 /// </summary>
 internal sealed class NpgsqlServiceDatabaseSqlVerifier(
     CloudNativePgOptions options,
     ILogger<NpgsqlServiceDatabaseSqlVerifier> logger) : IServiceDatabaseSqlVerifier
 {
     public async Task<ServiceDatabaseSqlVerificationResult> VerifyPreLoginPgHbaEnforcementAsync(
+        Guid tenantId,
         string writeHost,
         int port,
         CancellationToken cancellationToken)
     {
+        var trust = PostgreSqlTlsTrustResolver.ResolveForTenant(tenantId, writeHost, options.ServiceDatabases.TlsTrust);
+        if (!trust.IsValid)
+        {
+            return ServiceDatabaseSqlVerificationResult.Terminal(trust.ErrorCode!, trust.ErrorSummary!);
+        }
+
         var probes = new (string Role, string Database, SslMode SslMode)[]
         {
-            (ServiceDatabaseTarget.Identity.RoleName, ServiceDatabaseTarget.Clinical.DatabaseName, SslMode.Require),
+            (ServiceDatabaseTarget.Identity.RoleName, ServiceDatabaseTarget.Clinical.DatabaseName, SslMode.VerifyFull),
             (ServiceDatabaseTarget.Identity.RoleName, ServiceDatabaseTarget.Identity.DatabaseName, SslMode.Disable),
-            (ServiceDatabaseTarget.Identity.RoleName, "app", SslMode.Require),
-            (ServiceDatabaseTarget.Identity.RoleName, "postgres", SslMode.Require),
-            (ServiceDatabaseTarget.Clinical.RoleName, ServiceDatabaseTarget.Identity.DatabaseName, SslMode.Require),
+            (ServiceDatabaseTarget.Identity.RoleName, "app", SslMode.VerifyFull),
+            (ServiceDatabaseTarget.Identity.RoleName, "postgres", SslMode.VerifyFull),
+            (ServiceDatabaseTarget.Clinical.RoleName, ServiceDatabaseTarget.Identity.DatabaseName, SslMode.VerifyFull),
             (ServiceDatabaseTarget.Clinical.RoleName, ServiceDatabaseTarget.Clinical.DatabaseName, SslMode.Disable),
-            (ServiceDatabaseTarget.Clinical.RoleName, "app", SslMode.Require),
-            (ServiceDatabaseTarget.Clinical.RoleName, "postgres", SslMode.Require)
+            (ServiceDatabaseTarget.Clinical.RoleName, "app", SslMode.VerifyFull),
+            (ServiceDatabaseTarget.Clinical.RoleName, "postgres", SslMode.VerifyFull)
         };
 
         foreach (var probe in probes)
@@ -37,6 +46,7 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
                 probe.Role,
                 "__plat05b_nologin_probe__",
                 probe.SslMode,
+                probe.SslMode == SslMode.VerifyFull ? trust.CaCertificatePath : null,
                 requireExplicitPgHbaReject: true,
                 cancellationToken);
 
@@ -50,6 +60,7 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
     }
 
     public async Task<ServiceDatabaseSqlVerificationResult> RevokePublicConnectAndVerifyOwnerSessionAsync(
+        Guid tenantId,
         string writeHost,
         int port,
         ServiceDatabaseTarget target,
@@ -57,97 +68,40 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
         string password,
         CancellationToken cancellationToken)
     {
+        var trust = PostgreSqlTlsTrustResolver.ResolveForTenant(tenantId, writeHost, options.ServiceDatabases.TlsTrust);
+        if (!trust.IsValid)
+        {
+            return ServiceDatabaseSqlVerificationResult.Terminal(trust.ErrorCode!, trust.ErrorSummary!);
+        }
+
         var databaseIdentifier = ResolveAllowedDatabaseIdentifier(target);
-        var connectionString = BuildConnectionString(writeHost, port, target.DatabaseName, target.RoleName, password, SslMode.Require);
+        var connectionString = BuildConnectionString(
+            writeHost,
+            port,
+            target.DatabaseName,
+            target.RoleName,
+            password,
+            SslMode.VerifyFull,
+            trust.CaCertificatePath);
 
         try
         {
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync(cancellationToken);
 
-            await using (var revokeCommand = new NpgsqlCommand($"REVOKE CONNECT ON DATABASE \"{databaseIdentifier}\" FROM PUBLIC;", connection))
-            {
-                revokeCommand.CommandTimeout = options.ServiceDatabases.SqlCommandTimeoutSeconds;
-                await revokeCommand.ExecuteNonQueryAsync(cancellationToken);
-            }
-
-            const string verifySql = """
-                SELECT current_database()::text,
-                       current_user::text,
-                       pg_is_in_recovery(),
-                       r.rolcanlogin,
-                       r.rolsuper,
-                       r.rolcreatedb,
-                       r.rolcreaterole,
-                       r.rolreplication,
-                       r.rolbypassrls,
-                       pg_get_userbyid(d.datdba)::text,
-                       has_database_privilege('public', @dbName, 'CONNECT'),
-                       has_database_privilege(@ownerRole, @dbName, 'CONNECT'),
-                       has_database_privilege(@otherRole, @dbName, 'CONNECT')
-                FROM pg_database AS d
-                JOIN pg_roles AS r ON r.rolname = @ownerRole
-                WHERE d.datname = @dbName;
-                """;
-
-            await using var verifyCommand = new NpgsqlCommand(verifySql, connection);
-            verifyCommand.CommandTimeout = options.ServiceDatabases.SqlCommandTimeoutSeconds;
-            verifyCommand.Parameters.AddWithValue("dbName", target.DatabaseName);
-            verifyCommand.Parameters.AddWithValue("ownerRole", target.RoleName);
-            verifyCommand.Parameters.AddWithValue("otherRole", otherTarget.RoleName);
-
-            await using var reader = await verifyCommand.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken))
-            {
-                return ServiceDatabaseSqlVerificationResult.Terminal(
-                    "PG_ACL_VERIFICATION_FAILED",
-                    $"Could not verify PostgreSQL catalog metadata for service '{target.ServiceKey}'.");
-            }
-
-            var currentDb = reader.GetString(0);
-            var currentUser = reader.GetString(1);
-            var isReplica = reader.GetBoolean(2);
-            var canLogin = reader.GetBoolean(3);
-            var isSuper = reader.GetBoolean(4);
-            var canCreateDb = reader.GetBoolean(5);
-            var canCreateRole = reader.GetBoolean(6);
-            var hasReplication = reader.GetBoolean(7);
-            var hasBypassRls = reader.GetBoolean(8);
-            var ownerName = reader.GetString(9);
-            var publicCanConnect = reader.GetBoolean(10);
-            var ownerCanConnect = reader.GetBoolean(11);
-            var otherCanConnect = reader.GetBoolean(12);
-
-            if (!string.Equals(currentDb, target.DatabaseName, StringComparison.Ordinal)
-                || !string.Equals(currentUser, target.RoleName, StringComparison.Ordinal)
-                || isReplica
-                || !canLogin
-                || isSuper
-                || canCreateDb
-                || canCreateRole
-                || hasReplication
-                || hasBypassRls
-                || !string.Equals(ownerName, target.RoleName, StringComparison.Ordinal)
-                || publicCanConnect
-                || !ownerCanConnect
-                || otherCanConnect)
-            {
-                logger.LogWarning(
-                    "PostgreSQL ownership/ACL verification failed for service {ServiceKey} against {Host}:{Port}.",
-                    target.ServiceKey,
-                    writeHost,
-                    port);
-
-                return ServiceDatabaseSqlVerificationResult.Terminal(
-                    "PG_ACL_VERIFICATION_FAILED",
-                    $"PostgreSQL ownership, privileges, or CONNECT ACL invariants failed for service '{target.ServiceKey}'.");
-            }
-
-            return ServiceDatabaseSqlVerificationResult.Passed();
+            await ExecuteRevokePublicConnectAsync(connection, databaseIdentifier, cancellationToken);
+            return await VerifyOwnerCatalogMetadataAsync(connection, writeHost, port, target, otherTarget, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException)
+        {
+            logger.LogWarning("PostgreSQL owner session for service {ServiceKey} was cancelled.", target.ServiceKey);
+            return ServiceDatabaseSqlVerificationResult.Transient(
+                "PG_INFRASTRUCTURE_UNREACHABLE",
+                $"Tenant PostgreSQL instance was unreachable while hardening service '{target.ServiceKey}'.");
         }
         catch (PostgresException ex)
         {
@@ -164,25 +118,81 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
                     "PG_ACL_VERIFICATION_FAILED",
                     $"PostgreSQL rejected owner ACL hardening for service '{target.ServiceKey}' (SQLSTATE {ex.SqlState}).");
         }
-        catch (Exception ex) when (IsTransportOrTimeoutException(ex))
+        catch (AuthenticationException ex)
+        {
+            logger.LogError(
+                "PostgreSQL TLS authentication failed for service {ServiceKey} ({ExceptionType}).",
+                target.ServiceKey,
+                ex.GetType().Name);
+            return ServiceDatabaseSqlVerificationResult.Terminal(
+                "PG_TLS_VERIFICATION_FAILED",
+                $"PostgreSQL TLS server identity or CA validation failed for service '{target.ServiceKey}'.");
+        }
+        catch (NpgsqlException ex) when (IsTlsAuthenticationFailure(ex))
+        {
+            logger.LogError(
+                "PostgreSQL TLS validation failed for service {ServiceKey} ({ExceptionType}).",
+                target.ServiceKey,
+                ex.GetType().Name);
+            return ServiceDatabaseSqlVerificationResult.Terminal(
+                "PG_TLS_VERIFICATION_FAILED",
+                $"PostgreSQL TLS server identity or CA validation failed for service '{target.ServiceKey}'.");
+        }
+        catch (TimeoutException ex)
+        {
+            logger.LogWarning(
+                "PostgreSQL owner connection for service {ServiceKey} timed out ({ExceptionType}).",
+                target.ServiceKey,
+                ex.GetType().Name);
+            return ServiceDatabaseSqlVerificationResult.Transient(
+                "PG_INFRASTRUCTURE_UNREACHABLE",
+                $"Tenant PostgreSQL instance timed out while hardening service '{target.ServiceKey}'.");
+        }
+        catch (SocketException ex)
+        {
+            logger.LogWarning(
+                "PostgreSQL owner connection for service {ServiceKey} encountered socket error ({SocketErrorCode}).",
+                target.ServiceKey,
+                ex.SocketErrorCode);
+            return ServiceDatabaseSqlVerificationResult.Transient(
+                "PG_INFRASTRUCTURE_UNREACHABLE",
+                $"Tenant PostgreSQL instance was unreachable while hardening service '{target.ServiceKey}'.");
+        }
+        catch (NpgsqlException ex)
         {
             logger.LogWarning(
                 "PostgreSQL owner connection for service {ServiceKey} encountered transport error ({ExceptionType}).",
                 target.ServiceKey,
                 ex.GetType().Name);
-
             return ServiceDatabaseSqlVerificationResult.Transient(
                 "PG_INFRASTRUCTURE_UNREACHABLE",
                 $"Tenant PostgreSQL instance was unreachable while hardening service '{target.ServiceKey}'.");
         }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                "PostgreSQL owner verification for service {ServiceKey} failed unexpectedly ({ExceptionType}).",
+                target.ServiceKey,
+                ex.GetType().Name);
+            return ServiceDatabaseSqlVerificationResult.Terminal(
+                "PG_UNEXPECTED_VERIFICATION_ERROR",
+                $"Unexpected error verifying PostgreSQL service '{target.ServiceKey}'.");
+        }
     }
 
     public async Task<ServiceDatabaseSqlVerificationResult> VerifyPostLoginNegativeMatrixAsync(
+        Guid tenantId,
         string writeHost,
         int port,
         IReadOnlyDictionary<string, string> servicePasswords,
         CancellationToken cancellationToken)
     {
+        var trust = PostgreSqlTlsTrustResolver.ResolveForTenant(tenantId, writeHost, options.ServiceDatabases.TlsTrust);
+        if (!trust.IsValid)
+        {
+            return ServiceDatabaseSqlVerificationResult.Terminal(trust.ErrorCode!, trust.ErrorSummary!);
+        }
+
         var identityPassword = servicePasswords[ServiceDatabaseTarget.Identity.ServiceKey];
         var clinicalPassword = servicePasswords[ServiceDatabaseTarget.Clinical.ServiceKey];
 
@@ -190,14 +200,14 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
         {
             (ServiceDatabaseTarget.Identity.RoleName, identityPassword, ServiceDatabaseTarget.Identity.DatabaseName, SslMode.Disable),
             (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, ServiceDatabaseTarget.Clinical.DatabaseName, SslMode.Disable),
-            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, ServiceDatabaseTarget.Clinical.DatabaseName, SslMode.Require),
-            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, ServiceDatabaseTarget.Identity.DatabaseName, SslMode.Require),
-            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, "app", SslMode.Require),
-            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, "app", SslMode.Require),
-            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, "postgres", SslMode.Require),
-            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, "postgres", SslMode.Require),
-            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, "template1", SslMode.Require),
-            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, "template1", SslMode.Require)
+            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, ServiceDatabaseTarget.Clinical.DatabaseName, SslMode.VerifyFull),
+            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, ServiceDatabaseTarget.Identity.DatabaseName, SslMode.VerifyFull),
+            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, "app", SslMode.VerifyFull),
+            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, "app", SslMode.VerifyFull),
+            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, "postgres", SslMode.VerifyFull),
+            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, "postgres", SslMode.VerifyFull),
+            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, "template1", SslMode.VerifyFull),
+            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, "template1", SslMode.VerifyFull)
         };
 
         foreach (var testCase in matrix)
@@ -209,6 +219,7 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
                 testCase.Role,
                 testCase.Password,
                 testCase.SslMode,
+                testCase.SslMode == SslMode.VerifyFull ? trust.CaCertificatePath : null,
                 requireExplicitPgHbaReject: testCase.SslMode == SslMode.Disable,
                 cancellationToken);
 
@@ -221,6 +232,89 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
         return ServiceDatabaseSqlVerificationResult.Passed();
     }
 
+    private async Task ExecuteRevokePublicConnectAsync(
+        NpgsqlConnection connection,
+        string databaseIdentifier,
+        CancellationToken cancellationToken)
+    {
+        await using var revokeCommand = new NpgsqlCommand(
+            $"REVOKE CONNECT ON DATABASE \"{databaseIdentifier}\" FROM PUBLIC;",
+            connection);
+        revokeCommand.CommandTimeout = options.ServiceDatabases.SqlCommandTimeoutSeconds;
+        await revokeCommand.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private async Task<ServiceDatabaseSqlVerificationResult> VerifyOwnerCatalogMetadataAsync(
+        NpgsqlConnection connection,
+        string writeHost,
+        int port,
+        ServiceDatabaseTarget target,
+        ServiceDatabaseTarget otherTarget,
+        CancellationToken cancellationToken)
+    {
+        const string verifySql = """
+            SELECT current_database()::text,
+                   current_user::text,
+                   pg_is_in_recovery(),
+                   r.rolcanlogin,
+                   r.rolsuper,
+                   r.rolcreatedb,
+                   r.rolcreaterole,
+                   r.rolreplication,
+                   r.rolbypassrls,
+                   pg_get_userbyid(d.datdba)::text,
+                   has_database_privilege('public', @dbName, 'CONNECT'),
+                   has_database_privilege(@ownerRole, @dbName, 'CONNECT'),
+                   has_database_privilege(@otherRole, @dbName, 'CONNECT')
+            FROM pg_database AS d
+            JOIN pg_roles AS r ON r.rolname = @ownerRole
+            WHERE d.datname = @dbName;
+            """;
+
+        await using var verifyCommand = new NpgsqlCommand(verifySql, connection);
+        verifyCommand.CommandTimeout = options.ServiceDatabases.SqlCommandTimeoutSeconds;
+        verifyCommand.Parameters.AddWithValue("dbName", target.DatabaseName);
+        verifyCommand.Parameters.AddWithValue("ownerRole", target.RoleName);
+        verifyCommand.Parameters.AddWithValue("otherRole", otherTarget.RoleName);
+
+        await using var reader = await verifyCommand.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return ServiceDatabaseSqlVerificationResult.Terminal(
+                "PG_ACL_VERIFICATION_FAILED",
+                $"Could not verify PostgreSQL catalog metadata for service '{target.ServiceKey}'.");
+        }
+
+        var isCompliant = string.Equals(reader.GetString(0), target.DatabaseName, StringComparison.Ordinal)
+            && string.Equals(reader.GetString(1), target.RoleName, StringComparison.Ordinal)
+            && !reader.GetBoolean(2)
+            && reader.GetBoolean(3)
+            && !reader.GetBoolean(4)
+            && !reader.GetBoolean(5)
+            && !reader.GetBoolean(6)
+            && !reader.GetBoolean(7)
+            && !reader.GetBoolean(8)
+            && string.Equals(reader.GetString(9), target.RoleName, StringComparison.Ordinal)
+            && !reader.GetBoolean(10)
+            && reader.GetBoolean(11)
+            && !reader.GetBoolean(12);
+
+        if (!isCompliant)
+        {
+            logger.LogWarning(
+                "PostgreSQL ownership/ACL verification failed for service {ServiceKey} against {Host}:{Port}.",
+                target.ServiceKey,
+                writeHost,
+                port);
+
+            return ServiceDatabaseSqlVerificationResult.Terminal(
+                "PG_ACL_VERIFICATION_FAILED",
+                $"PostgreSQL ownership, privileges, or CONNECT ACL invariants failed for service '{target.ServiceKey}'.");
+        }
+
+        return ServiceDatabaseSqlVerificationResult.Passed();
+    }
+
     private async Task<ServiceDatabaseSqlVerificationResult> ProbeDeniedConnectionAsync(
         string writeHost,
         int port,
@@ -228,10 +322,18 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
         string username,
         string password,
         SslMode sslMode,
+        string? rootCertificatePath,
         bool requireExplicitPgHbaReject,
         CancellationToken cancellationToken)
     {
-        var connectionString = BuildConnectionString(writeHost, port, database, username, password, sslMode);
+        var connectionString = BuildConnectionString(
+            writeHost,
+            port,
+            database,
+            username,
+            password,
+            sslMode,
+            rootCertificatePath);
 
         try
         {
@@ -252,37 +354,65 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
         {
             throw;
         }
+        catch (OperationCanceledException)
+        {
+            return ServiceDatabaseSqlVerificationResult.Transient(
+                "PG_INFRASTRUCTURE_UNREACHABLE",
+                "Tenant PostgreSQL instance was unreachable during isolation verification.");
+        }
         catch (PostgresException ex)
         {
-            var isPgHbaReject = string.Equals(ex.SqlState, "28000", StringComparison.Ordinal)
-                && ex.MessageText.Contains("pg_hba.conf rejects connection", StringComparison.OrdinalIgnoreCase);
-
-            if (isPgHbaReject)
-            {
-                return ServiceDatabaseSqlVerificationResult.Passed();
-            }
-
-            if (!requireExplicitPgHbaReject && string.Equals(ex.SqlState, "42501", StringComparison.Ordinal))
-            {
-                return ServiceDatabaseSqlVerificationResult.Passed();
-            }
-
-            logger.LogWarning(
-                "Negative PostgreSQL probe ({Role}->{Database}, SslMode={SslMode}) did not fail with expected policy enforcement (SQLSTATE={SqlState}).",
+            return ClassifyNegativeProbePostgresException(ex, database, username, sslMode, requireExplicitPgHbaReject);
+        }
+        catch (AuthenticationException ex)
+        {
+            logger.LogError(
+                "Negative PostgreSQL probe ({Role}->{Database}, SslMode={SslMode}) failed TLS validation ({ExceptionType}).",
                 username,
                 database,
                 sslMode,
-                ex.SqlState);
-
-            return string.Equals(ex.SqlState, "57P03", StringComparison.Ordinal)
-                ? ServiceDatabaseSqlVerificationResult.Transient(
-                    "PG_INFRASTRUCTURE_UNREACHABLE",
-                    "Tenant PostgreSQL instance is still starting up during isolation verification.")
-                : ServiceDatabaseSqlVerificationResult.Transient(
-                    "CNPG_PGHBA_NOT_APPLIED",
-                    $"Expected pg_hba TLS/database restriction was not yet active for '{username}' on '{database}' (SQLSTATE {ex.SqlState}).");
+                ex.GetType().Name);
+            return ServiceDatabaseSqlVerificationResult.Terminal(
+                "PG_TLS_VERIFICATION_FAILED",
+                "PostgreSQL TLS server validation failed during isolation verification; TLS errors are never accepted as SQL isolation.");
         }
-        catch (Exception ex) when (IsTransportOrTimeoutException(ex))
+        catch (NpgsqlException ex) when (IsTlsAuthenticationFailure(ex))
+        {
+            logger.LogError(
+                "Negative PostgreSQL probe ({Role}->{Database}, SslMode={SslMode}) failed TLS validation ({ExceptionType}).",
+                username,
+                database,
+                sslMode,
+                ex.GetType().Name);
+            return ServiceDatabaseSqlVerificationResult.Terminal(
+                "PG_TLS_VERIFICATION_FAILED",
+                "PostgreSQL TLS server validation failed during isolation verification; TLS errors are never accepted as SQL isolation.");
+        }
+        catch (TimeoutException ex)
+        {
+            logger.LogWarning(
+                "Negative PostgreSQL probe ({Role}->{Database}, SslMode={SslMode}) timed out ({ExceptionType}).",
+                username,
+                database,
+                sslMode,
+                ex.GetType().Name);
+            return ServiceDatabaseSqlVerificationResult.Transient(
+                "PG_INFRASTRUCTURE_UNREACHABLE",
+                "Tenant PostgreSQL instance timed out during isolation verification.");
+        }
+        catch (SocketException ex)
+        {
+            logger.LogWarning(
+                "Negative PostgreSQL probe ({Role}->{Database}, SslMode={SslMode}) encountered socket error ({SocketErrorCode}).",
+                username,
+                database,
+                sslMode,
+                ex.SocketErrorCode);
+            return ServiceDatabaseSqlVerificationResult.Transient(
+                "PG_INFRASTRUCTURE_UNREACHABLE",
+                "Tenant PostgreSQL instance was unreachable during isolation verification.");
+        }
+        catch (NpgsqlException ex)
         {
             logger.LogWarning(
                 "Negative PostgreSQL probe ({Role}->{Database}, SslMode={SslMode}) encountered transport error ({ExceptionType}).",
@@ -290,11 +420,58 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
                 database,
                 sslMode,
                 ex.GetType().Name);
-
             return ServiceDatabaseSqlVerificationResult.Transient(
                 "PG_INFRASTRUCTURE_UNREACHABLE",
                 "Tenant PostgreSQL instance was unreachable during isolation verification.");
         }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                "Negative PostgreSQL probe ({Role}->{Database}, SslMode={SslMode}) failed unexpectedly ({ExceptionType}).",
+                username,
+                database,
+                sslMode,
+                ex.GetType().Name);
+            return ServiceDatabaseSqlVerificationResult.Terminal(
+                "PG_UNEXPECTED_VERIFICATION_ERROR",
+                "Unexpected error during PostgreSQL isolation verification.");
+        }
+    }
+
+    private ServiceDatabaseSqlVerificationResult ClassifyNegativeProbePostgresException(
+        PostgresException ex,
+        string database,
+        string username,
+        SslMode sslMode,
+        bool requireExplicitPgHbaReject)
+    {
+        var isPgHbaReject = string.Equals(ex.SqlState, "28000", StringComparison.Ordinal)
+            && ex.MessageText.Contains("pg_hba.conf rejects connection", StringComparison.OrdinalIgnoreCase);
+
+        if (isPgHbaReject)
+        {
+            return ServiceDatabaseSqlVerificationResult.Passed();
+        }
+
+        if (!requireExplicitPgHbaReject && string.Equals(ex.SqlState, "42501", StringComparison.Ordinal))
+        {
+            return ServiceDatabaseSqlVerificationResult.Passed();
+        }
+
+        logger.LogWarning(
+            "Negative PostgreSQL probe ({Role}->{Database}, SslMode={SslMode}) did not fail with expected policy enforcement (SQLSTATE={SqlState}).",
+            username,
+            database,
+            sslMode,
+            ex.SqlState);
+
+        return string.Equals(ex.SqlState, "57P03", StringComparison.Ordinal)
+            ? ServiceDatabaseSqlVerificationResult.Transient(
+                "PG_INFRASTRUCTURE_UNREACHABLE",
+                "Tenant PostgreSQL instance is still starting up during isolation verification.")
+            : ServiceDatabaseSqlVerificationResult.Transient(
+                "CNPG_PGHBA_NOT_APPLIED",
+                $"Expected pg_hba TLS/database restriction was not yet active for '{username}' on '{database}' (SQLSTATE {ex.SqlState}).");
     }
 
     private string BuildConnectionString(
@@ -303,7 +480,8 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
         string database,
         string username,
         string password,
-        SslMode sslMode)
+        SslMode sslMode,
+        string? rootCertificatePath)
     {
         var builder = new NpgsqlConnectionStringBuilder
         {
@@ -318,6 +496,16 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
             CommandTimeout = options.ServiceDatabases.SqlCommandTimeoutSeconds
         };
 
+        if (sslMode == SslMode.VerifyFull)
+        {
+            if (string.IsNullOrWhiteSpace(rootCertificatePath))
+            {
+                throw new InvalidOperationException("RootCertificate path is required when SslMode is VerifyFull.");
+            }
+
+            builder.RootCertificate = rootCertificatePath;
+        }
+
         return builder.ConnectionString;
     }
 
@@ -329,8 +517,32 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
             _ => throw new InvalidOperationException($"Unsupported target database identifier '{target.DatabaseName}'.")
         };
 
-    private static bool IsTransportOrTimeoutException(Exception ex)
-        => ex is TimeoutException or SocketException
-            || (ex is NpgsqlException npgsql && npgsql is not PostgresException)
-            || ex is OperationCanceledException;
+    private static bool IsTlsAuthenticationFailure(Exception? exception)
+    {
+        var current = exception;
+        while (current is not null)
+        {
+            if (current is AuthenticationException or CryptographicException)
+            {
+                return true;
+            }
+
+            if (current is AggregateException aggregate)
+            {
+                foreach (var inner in aggregate.InnerExceptions)
+                {
+                    if (IsTlsAuthenticationFailure(inner))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            current = current.InnerException;
+        }
+
+        return false;
+    }
 }

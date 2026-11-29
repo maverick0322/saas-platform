@@ -84,7 +84,7 @@ internal static class CloudNativePgClusterEvaluator
                 ErrorSummary: "Target CloudNativePG cluster is marked for deletion and cannot be used.");
         }
 
-        if (!IsSpecCompatible(snapshot, options))
+        if (!IsSpecCompatible(snapshot, context, options))
         {
             return new CloudNativePgClusterEvaluation(
                 CloudNativePgClusterEvaluationKind.TerminalConflict,
@@ -194,7 +194,10 @@ internal static class CloudNativePgClusterEvaluator
     private static string NormalizeHbaLine(string line)
         => string.Join(' ', line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
-    private static bool IsSpecCompatible(CloudNativePgClusterSnapshot snapshot, CloudNativePgOptions options)
+    private static bool IsSpecCompatible(
+        CloudNativePgClusterSnapshot snapshot,
+        ProvisioningStageContext context,
+        CloudNativePgOptions options)
     {
         if (snapshot.Instances != options.Instances)
         {
@@ -202,6 +205,15 @@ internal static class CloudNativePgClusterEvaluator
         }
 
         if (!string.Equals(snapshot.ImageName, options.ImageName, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var expectedWriteHost = $"{CloudNativePgClusterSpec.BuildClusterName(context.TenantId)}-rw.{options.Namespace}.{options.ServiceDatabases.ServiceDnsSuffix}";
+        var isLegacyException = options.ServiceDatabases.TlsTrust.MatchesLegacyException(context.TenantId, expectedWriteHost);
+        var hasExpectedServerCaSecret = string.Equals(snapshot.ServerCaSecret, options.ServerCaSecretName, StringComparison.Ordinal);
+
+        if (!hasExpectedServerCaSecret && !(isLegacyException && string.IsNullOrWhiteSpace(snapshot.ServerCaSecret)))
         {
             return false;
         }

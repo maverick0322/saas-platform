@@ -173,7 +173,11 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
         }
 
         // Paso 5a: Comprobar en vivo las restricciones de pg_hba antes de habilitar LOGIN.
-        var preLoginCheck = await sqlVerifier.VerifyPreLoginPgHbaEnforcementAsync(writeHost, port, cancellationToken);
+        var preLoginCheck = await sqlVerifier.VerifyPreLoginPgHbaEnforcementAsync(
+            context.TenantId,
+            writeHost,
+            port,
+            cancellationToken);
         if (preLoginCheck.Outcome != ServiceDatabaseSqlVerificationOutcome.Passed)
         {
             return MapSqlFailure(preLoginCheck);
@@ -203,6 +207,7 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
 
         // Pasos 6 y 7: Conectar por TLS como cada propietario, revocar CONNECT de PUBLIC y validar ACL/privilegios.
         var revokeIdentity = await sqlVerifier.RevokePublicConnectAndVerifyOwnerSessionAsync(
+            context.TenantId,
             writeHost,
             port,
             ServiceDatabaseTarget.Identity,
@@ -215,6 +220,7 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
         }
 
         var revokeClinical = await sqlVerifier.RevokePublicConnectAndVerifyOwnerSessionAsync(
+            context.TenantId,
             writeHost,
             port,
             ServiceDatabaseTarget.Clinical,
@@ -228,6 +234,7 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
 
         // Paso 8: Verificar matriz negativa de conectividad post-LOGIN (sin TLS, cruzado, postgres/template1).
         var negativeMatrix = await sqlVerifier.VerifyPostLoginNegativeMatrixAsync(
+            context.TenantId,
             writeHost,
             port,
             passwordsByService,
@@ -235,6 +242,18 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
         if (negativeMatrix.Outcome != ServiceDatabaseSqlVerificationOutcome.Passed)
         {
             return MapSqlFailure(negativeMatrix);
+        }
+
+        var trust = PostgreSqlTlsTrustResolver.ResolveForTenant(
+            context.TenantId,
+            writeHost,
+            options.ServiceDatabases.TlsTrust);
+        if (!trust.IsValid)
+        {
+            return new ProvisioningStageResult(
+                ProvisioningStageOutcomeKind.TerminalFailure,
+                ErrorCode: trust.ErrorCode ?? "PG_TLS_CONFIGURATION_INVALID",
+                ErrorSummary: trust.ErrorSummary ?? "PostgreSQL TLS trust configuration is invalid.");
         }
 
         // Paso 9: Distribuir conexiones hacia Secrets consolidados de consumidores solo tras superar todas las verificaciones.
@@ -246,6 +265,7 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
                 writeHost,
                 port,
                 passwordsByService[target.ServiceKey],
+                trust.CaCertificatePath!,
                 cancellationToken);
             if (distributeFailure is not null)
             {
@@ -712,11 +732,17 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
         string writeHost,
         int port,
         string password,
+        string rootCertificatePath,
         CancellationToken cancellationToken)
     {
         var targetSecret = ServiceDatabaseTarget.ResolveDistributionSecret(target, options.ServiceDatabases);
         var entryKey = ServiceDatabaseTarget.BuildDistributionEntryKey(context.TenantId);
-        var expectedConnectionString = ServiceDatabaseTarget.BuildServiceConnectionString(writeHost, port, target, password);
+        var expectedConnectionString = ServiceDatabaseTarget.BuildServiceConnectionString(
+            writeHost,
+            port,
+            target,
+            password,
+            rootCertificatePath);
 
         for (var attempt = 0; attempt < options.ServiceDatabases.SecretDistributionMaxConcurrencyRetries; attempt++)
         {
@@ -750,10 +776,15 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
                     return null;
                 }
 
-                return new ProvisioningStageResult(
-                    ProvisioningStageOutcomeKind.TerminalFailure,
-                    ErrorCode: "CNPG_DISTRIBUTION_SECRET_CONFLICT",
-                    ErrorSummary: $"Distribution Secret for service '{target.ServiceKey}' already contains an incompatible tenant connection.");
+                if (!ServiceDatabaseTarget.CanUpgradeDistributedConnectionFromRequireToVerifyFull(
+                        existingEntry,
+                        expectedConnectionString))
+                {
+                    return new ProvisioningStageResult(
+                        ProvisioningStageOutcomeKind.TerminalFailure,
+                        ErrorCode: "CNPG_DISTRIBUTION_SECRET_CONFLICT",
+                        ErrorSummary: $"Distribution Secret for service '{target.ServiceKey}' already contains an incompatible tenant connection.");
+                }
             }
 
             var updatedData = new Dictionary<string, string>(existingSecret.Data, StringComparer.Ordinal)

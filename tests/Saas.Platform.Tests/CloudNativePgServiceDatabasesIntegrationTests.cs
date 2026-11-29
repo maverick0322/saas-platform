@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using DotNet.Testcontainers.Builders;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -20,10 +22,19 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
             set -euo pipefail
             apk add --no-cache openssl >/dev/null 2>&1
             mkdir -p /tmp/pgssl /tmp/pgdata
-            openssl req -new -x509 -days 1 -nodes -subj "/CN=plat05b-it" \
-              -out /tmp/pgssl/server.crt -keyout /tmp/pgssl/server.key >/dev/null 2>&1
+            cat > /tmp/pgssl/ext.cnf <<EOF
+            [v3_req]
+            subjectAltName = DNS:localhost,DNS:host.docker.internal,IP:127.0.0.1
+            extendedKeyUsage = serverAuth
+            EOF
+            openssl req -new -x509 -days 2 -nodes -subj "/CN=plat05b-ca" \
+              -out /tmp/pgssl/ca.crt -keyout /tmp/pgssl/ca.key >/dev/null 2>&1
+            openssl req -new -nodes -subj "/CN=localhost" \
+              -out /tmp/pgssl/server.csr -keyout /tmp/pgssl/server.key >/dev/null 2>&1
+            openssl x509 -req -in /tmp/pgssl/server.csr -CA /tmp/pgssl/ca.crt -CAkey /tmp/pgssl/ca.key \
+              -CAcreateserial -out /tmp/pgssl/server.crt -days 2 -extfile /tmp/pgssl/ext.cnf -extensions v3_req >/dev/null 2>&1
             chown -R postgres:postgres /tmp/pgssl /tmp/pgdata
-            chmod 600 /tmp/pgssl/server.key
+            chmod 600 /tmp/pgssl/server.key /tmp/pgssl/ca.key
 
             su - postgres -c "initdb -D /tmp/pgdata --auth=trust >/dev/null"
             cat >> /tmp/pgdata/postgresql.conf <<EOF
@@ -64,19 +75,25 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
 
         var host = pgContainer.Hostname;
         var port = pgContainer.GetMappedPublicPort(5432);
+        var caBytes = await pgContainer.ReadFileAsync("/tmp/pgssl/ca.crt", ct);
+        var trustDir = Path.Combine(Path.GetTempPath(), $"plat05b-it-tls-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(trustDir);
+        await File.WriteAllBytesAsync(Path.Combine(trustDir, "ca.crt"), caBytes, ct);
 
+        var tenantId = Guid.NewGuid();
         var options = CreateEnabledOptions();
         options.ServiceDatabases.PostgreSqlPort = port;
+        options.ServiceDatabases.TlsTrust.TrustDirectory = trustDir;
         var verifier = new NpgsqlServiceDatabaseSqlVerifier(
             options,
             NullLogger<NpgsqlServiceDatabaseSqlVerifier>.Instance);
 
         // 1. Pre-LOGIN pg_hba enforcement (roles siguen NOLOGIN)
-        var preLogin = await verifier.VerifyPreLoginPgHbaEnforcementAsync(host, port, ct);
+        var preLogin = await verifier.VerifyPreLoginPgHbaEnforcementAsync(tenantId, host, port, ct);
         Assert.Equal(ServiceDatabaseSqlVerificationOutcome.Passed, preLogin.Outcome);
 
         // 2. Host/puerto inalcanzable debe reportar indisponibilidad, nunca aceptarse como rechazo de pg_hba
-        var unreachable = await verifier.VerifyPreLoginPgHbaEnforcementAsync("127.0.0.1", 1, ct);
+        var unreachable = await verifier.VerifyPreLoginPgHbaEnforcementAsync(tenantId, "127.0.0.1", 1, ct);
         Assert.Equal(ServiceDatabaseSqlVerificationOutcome.TransientFailure, unreachable.Outcome);
         Assert.Equal("PG_INFRASTRUCTURE_UNREACHABLE", unreachable.ErrorCode);
 
@@ -92,6 +109,7 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
 
         // 4. Revocar CONNECT FROM PUBLIC como cada propietario en TLS y validar ACL/privilegios
         var revokeIdentity = await verifier.RevokePublicConnectAndVerifyOwnerSessionAsync(
+            tenantId,
             host,
             port,
             ServiceDatabaseTarget.Identity,
@@ -101,6 +119,7 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
         Assert.Equal(ServiceDatabaseSqlVerificationOutcome.Passed, revokeIdentity.Outcome);
 
         var revokeClinical = await verifier.RevokePublicConnectAndVerifyOwnerSessionAsync(
+            tenantId,
             host,
             port,
             ServiceDatabaseTarget.Clinical,
@@ -125,7 +144,7 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
             [ServiceDatabaseTarget.Identity.ServiceKey] = identityPassword,
             [ServiceDatabaseTarget.Clinical.ServiceKey] = clinicalPassword
         };
-        var negativeMatrix = await verifier.VerifyPostLoginNegativeMatrixAsync(host, port, passwords, ct);
+        var negativeMatrix = await verifier.VerifyPostLoginNegativeMatrixAsync(tenantId, host, port, passwords, ct);
         Assert.Equal(ServiceDatabaseSqlVerificationOutcome.Passed, negativeMatrix.Outcome);
 
         // 7. Quitar reglas pg_hba restrictivas y comprobar que VerifyPreLogin distingue ausencia de reglas
@@ -136,7 +155,7 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
             ],
             ct);
 
-        var missingPgHba = await verifier.VerifyPreLoginPgHbaEnforcementAsync(host, port, ct);
+        var missingPgHba = await verifier.VerifyPreLoginPgHbaEnforcementAsync(tenantId, host, port, ct);
         Assert.Equal(ServiceDatabaseSqlVerificationOutcome.TransientFailure, missingPgHba.Outcome);
         Assert.Equal("CNPG_PGHBA_NOT_APPLIED", missingPgHba.ErrorCode);
     }
@@ -598,6 +617,20 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
         return (result.Tenant.Id, result.Tenant.InitialProvisioning.OperationId, result.Tenant.InitialProvisioning.ProvisioningRequestId);
     }
 
+    private static readonly string TestTlsDirectory = CreateTestTlsDirectory();
+
+    private static string CreateTestTlsDirectory()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"plat05b-it-opts-tls-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=vital-test-pg-ca", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+        File.WriteAllText(Path.Combine(directory, "ca.crt"), cert.ExportCertificatePem());
+        return directory;
+    }
+
     private static CloudNativePgOptions CreateEnabledOptions(bool serviceDatabasesEnabled = true)
         => new()
         {
@@ -621,6 +654,11 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
                 {
                     Namespace = "saas-vital",
                     Name = "clinical-tenant-connections"
+                },
+                TlsTrust = new PostgreSqlTlsTrustOptions
+                {
+                    TrustDirectory = TestTlsDirectory,
+                    CommonCaFileName = "ca.crt"
                 }
             }
         };
@@ -671,7 +709,8 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
             "ClusterIsReady",
             1,
             CloudNativePgClusterSpec.RequiredServicePgHbaRules,
-            $"{CloudNativePgClusterSpec.BuildClusterName(tenantId)}-rw");
+            $"{CloudNativePgClusterSpec.BuildClusterName(tenantId)}-rw",
+            options.ServerCaSecretName);
 
     private sealed class MutableTimeProvider(DateTimeOffset initialUtc) : TimeProvider
     {
@@ -691,21 +730,21 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
 
     private sealed class AlwaysPassSqlVerifier : IServiceDatabaseSqlVerifier
     {
-        public Task<ServiceDatabaseSqlVerificationResult> VerifyPreLoginPgHbaEnforcementAsync(string writeHost, int port, CancellationToken cancellationToken)
+        public Task<ServiceDatabaseSqlVerificationResult> VerifyPreLoginPgHbaEnforcementAsync(Guid tenantId, string writeHost, int port, CancellationToken cancellationToken)
             => Task.FromResult(ServiceDatabaseSqlVerificationResult.Passed());
-        public Task<ServiceDatabaseSqlVerificationResult> RevokePublicConnectAndVerifyOwnerSessionAsync(string writeHost, int port, ServiceDatabaseTarget target, ServiceDatabaseTarget otherTarget, string password, CancellationToken cancellationToken)
+        public Task<ServiceDatabaseSqlVerificationResult> RevokePublicConnectAndVerifyOwnerSessionAsync(Guid tenantId, string writeHost, int port, ServiceDatabaseTarget target, ServiceDatabaseTarget otherTarget, string password, CancellationToken cancellationToken)
             => Task.FromResult(ServiceDatabaseSqlVerificationResult.Passed());
-        public Task<ServiceDatabaseSqlVerificationResult> VerifyPostLoginNegativeMatrixAsync(string writeHost, int port, IReadOnlyDictionary<string, string> servicePasswords, CancellationToken cancellationToken)
+        public Task<ServiceDatabaseSqlVerificationResult> VerifyPostLoginNegativeMatrixAsync(Guid tenantId, string writeHost, int port, IReadOnlyDictionary<string, string> servicePasswords, CancellationToken cancellationToken)
             => Task.FromResult(ServiceDatabaseSqlVerificationResult.Passed());
     }
 
     private sealed class FailingAclSqlVerifier : IServiceDatabaseSqlVerifier
     {
-        public Task<ServiceDatabaseSqlVerificationResult> VerifyPreLoginPgHbaEnforcementAsync(string writeHost, int port, CancellationToken cancellationToken)
+        public Task<ServiceDatabaseSqlVerificationResult> VerifyPreLoginPgHbaEnforcementAsync(Guid tenantId, string writeHost, int port, CancellationToken cancellationToken)
             => Task.FromResult(ServiceDatabaseSqlVerificationResult.Passed());
-        public Task<ServiceDatabaseSqlVerificationResult> RevokePublicConnectAndVerifyOwnerSessionAsync(string writeHost, int port, ServiceDatabaseTarget target, ServiceDatabaseTarget otherTarget, string password, CancellationToken cancellationToken)
+        public Task<ServiceDatabaseSqlVerificationResult> RevokePublicConnectAndVerifyOwnerSessionAsync(Guid tenantId, string writeHost, int port, ServiceDatabaseTarget target, ServiceDatabaseTarget otherTarget, string password, CancellationToken cancellationToken)
             => Task.FromResult(ServiceDatabaseSqlVerificationResult.Terminal("PG_ACL_VERIFICATION_FAILED", "PUBLIC CONNECT remained granted."));
-        public Task<ServiceDatabaseSqlVerificationResult> VerifyPostLoginNegativeMatrixAsync(string writeHost, int port, IReadOnlyDictionary<string, string> servicePasswords, CancellationToken cancellationToken)
+        public Task<ServiceDatabaseSqlVerificationResult> VerifyPostLoginNegativeMatrixAsync(Guid tenantId, string writeHost, int port, IReadOnlyDictionary<string, string> servicePasswords, CancellationToken cancellationToken)
             => Task.FromResult(ServiceDatabaseSqlVerificationResult.Passed());
     }
 

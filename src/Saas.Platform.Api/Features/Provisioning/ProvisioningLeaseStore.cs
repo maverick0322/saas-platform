@@ -5,6 +5,13 @@ using Saas.Platform.Api.Persistence;
 
 namespace Saas.Platform.Api.Features.Provisioning;
 
+public enum ClinicalKeyEvidencePersistStatus
+{
+    Persisted = 0,
+    LeaseLost = 1,
+    AlreadyPresentConflict = 2
+}
+
 public sealed record ProvisioningLeaseToken(
     Guid OperationId,
     string LeaseOwner,
@@ -26,8 +33,20 @@ public sealed record AcquiredProvisioningOperation(
     ProvisioningStageState IdentityStageState,
     string? InfrastructureResourceRef,
     string? ClinicalMigrationVersion,
-    string? InitialAdminAccountId)
+    string? InitialAdminAccountId,
+    uint? ClinicalEncryptionKeyVersion = null,
+    byte[]? ClinicalEncryptionKeyFingerprint = null)
 {
+    public AcquiredProvisioningOperation WithClinicalEncryptionKeyEvidence(uint keyVersion, byte[] fingerprint)
+    {
+        TenantProvisioningOperation.ValidateClinicalEncryptionKeyEvidence(keyVersion, fingerprint);
+        return this with
+        {
+            ClinicalEncryptionKeyVersion = keyVersion,
+            ClinicalEncryptionKeyFingerprint = [.. fingerprint]
+        };
+    }
+
     public ProvisioningStageState GetStageState(ProvisioningStage stage) => stage switch
     {
         ProvisioningStage.InfrastructureInstance => InfrastructureStageState,
@@ -228,7 +247,9 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                 op.identity_stage_state,
                 op.infrastructure_resource_ref,
                 op.clinical_migration_version,
-                op.initial_admin_account_id
+                op.initial_admin_account_id,
+                op.clinical_encryption_key_version,
+                op.clinical_encryption_key_fingerprint
             FROM platform.tenant_provisioning_operations AS op
             INNER JOIN platform.tenants AS t ON t.id = op.tenant_id
             WHERE op.id = @operationId;
@@ -286,7 +307,9 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                     IdentityStageState: ProvisioningStageStateExtensions.ParseCode(reader.GetString(14)),
                     InfrastructureResourceRef: reader.IsDBNull(15) ? null : reader.GetString(15),
                     ClinicalMigrationVersion: reader.IsDBNull(16) ? null : reader.GetString(16),
-                    InitialAdminAccountId: reader.IsDBNull(17) ? null : reader.GetString(17));
+                    InitialAdminAccountId: reader.IsDBNull(17) ? null : reader.GetString(17),
+                    ClinicalEncryptionKeyVersion: reader.IsDBNull(18) ? null : checked((uint)reader.GetInt64(18)),
+                    ClinicalEncryptionKeyFingerprint: reader.IsDBNull(19) ? null : reader.GetFieldValue<byte[]>(19));
             }
         }
 
@@ -372,6 +395,100 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         }
 
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    public async Task<ClinicalKeyEvidencePersistStatus> TryPersistClinicalEncryptionKeyEvidenceAsync(
+        ProvisioningLeaseToken token,
+        uint keyVersion,
+        ReadOnlyMemory<byte> fingerprint,
+        DateTimeOffset utcNow,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        TenantProvisioningOperation.ValidateClinicalEncryptionKeyEvidence(keyVersion, fingerprint.Span);
+
+        var nowUtc = utcNow.ToUniversalTime();
+        var fingerprintBytes = fingerprint.ToArray();
+
+        const string updateSql = """
+            UPDATE platform.tenant_provisioning_operations
+            SET clinical_encryption_key_version = @keyVersion,
+                clinical_encryption_key_fingerprint = @fingerprint,
+                updated_at_utc = @utcNow,
+                concurrency_stamp = @concurrencyStamp
+            WHERE id = @id
+              AND status = 'IN_PROGRESS'
+              AND lease_owner = @leaseOwner
+              AND lease_version = @leaseVersion
+              AND lease_until_utc > @utcNow
+              AND clinical_encryption_key_version IS NULL
+              AND clinical_encryption_key_fingerprint IS NULL;
+            """;
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        await using (var updateCommand = new NpgsqlCommand(updateSql, connection))
+        {
+            AddFenceParameters(updateCommand, token, nowUtc);
+            updateCommand.Parameters.AddWithValue("keyVersion", checked((long)keyVersion));
+            updateCommand.Parameters.AddWithValue("fingerprint", fingerprintBytes);
+
+            if (await updateCommand.ExecuteNonQueryAsync(cancellationToken) == 1)
+            {
+                return ClinicalKeyEvidencePersistStatus.Persisted;
+            }
+        }
+
+        const string inspectSql = """
+            SELECT clinical_encryption_key_version IS NOT NULL OR clinical_encryption_key_fingerprint IS NOT NULL
+            FROM platform.tenant_provisioning_operations
+            WHERE id = @id
+              AND status = 'IN_PROGRESS'
+              AND lease_owner = @leaseOwner
+              AND lease_version = @leaseVersion
+              AND lease_until_utc > @utcNow;
+            """;
+
+        await using var inspectCommand = new NpgsqlCommand(inspectSql, connection);
+        inspectCommand.Parameters.AddWithValue("id", token.OperationId);
+        inspectCommand.Parameters.AddWithValue("leaseOwner", token.LeaseOwner);
+        inspectCommand.Parameters.AddWithValue("leaseVersion", token.LeaseVersion);
+        inspectCommand.Parameters.AddWithValue("utcNow", nowUtc);
+
+        var hasActiveFence = await inspectCommand.ExecuteScalarAsync(cancellationToken);
+        return hasActiveFence is bool
+            ? ClinicalKeyEvidencePersistStatus.AlreadyPresentConflict
+            : ClinicalKeyEvidencePersistStatus.LeaseLost;
+    }
+
+    public async Task<bool> IsLeaseStillValidAsync(
+        ProvisioningLeaseToken token,
+        DateTimeOffset utcNow,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+
+        const string sql = """
+            SELECT 1
+            FROM platform.tenant_provisioning_operations
+            WHERE id = @id
+              AND status = 'IN_PROGRESS'
+              AND lease_owner = @leaseOwner
+              AND lease_version = @leaseVersion
+              AND lease_until_utc > @utcNow;
+            """;
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", token.OperationId);
+        command.Parameters.AddWithValue("leaseOwner", token.LeaseOwner);
+        command.Parameters.AddWithValue("leaseVersion", token.LeaseVersion);
+        command.Parameters.AddWithValue("utcNow", utcNow.ToUniversalTime());
+
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
 
     public async Task<bool> TryReleaseWithRecoverableFailureAsync(

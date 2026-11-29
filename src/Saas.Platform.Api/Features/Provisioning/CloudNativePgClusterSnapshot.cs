@@ -29,7 +29,8 @@ internal sealed record CloudNativePgClusterSnapshot(
     string? ReadyConditionReason,
     long? ReadyConditionObservedGeneration,
     IReadOnlyList<string>? PgHbaRules = null,
-    string? WriteService = null)
+    string? WriteService = null,
+    string? ServerCaSecret = null)
 {
     public static bool TryParse(JsonElement root, out CloudNativePgClusterSnapshot? snapshot)
     {
@@ -65,11 +66,17 @@ internal sealed record CloudNativePgClusterSnapshot(
         string? memoryRequest = null;
         string? memoryLimit = null;
         IReadOnlyList<string>? pgHbaRules = null;
+        string? serverCaSecret = null;
 
         if (root.TryGetProperty("spec", out var spec) && spec.ValueKind == JsonValueKind.Object)
         {
             instances = GetInt32OrNull(spec, "instances");
             imageName = GetStringOrNull(spec, "imageName");
+
+            if (spec.TryGetProperty("certificates", out var certificates) && certificates.ValueKind == JsonValueKind.Object)
+            {
+                serverCaSecret = GetStringOrNull(certificates, "serverCASecret");
+            }
 
             if (spec.TryGetProperty("postgresql", out var postgresql) && postgresql.ValueKind == JsonValueKind.Object
                 && postgresql.TryGetProperty("pg_hba", out var hbaElement) && hbaElement.ValueKind == JsonValueKind.Array)
@@ -177,7 +184,8 @@ internal sealed record CloudNativePgClusterSnapshot(
             readyConditionReason,
             readyConditionObservedGeneration,
             pgHbaRules,
-            writeService);
+            writeService,
+            serverCaSecret);
 
         return true;
     }

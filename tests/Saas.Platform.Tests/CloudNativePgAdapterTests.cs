@@ -679,7 +679,8 @@ public sealed class CloudNativePgAdapterTests
             phase,
             readyConditionStatus,
             "ClusterIsReady",
-            readyConditionObservedGeneration);
+            readyConditionObservedGeneration,
+            ServerCaSecret: options.ServerCaSecretName);
     }
 
     private sealed class StubCloudNativePgClusterClient(

@@ -94,6 +94,10 @@ internal sealed class TenantProvisioningOperationConfiguration : IEntityTypeConf
                 "clinical_migration_version IS NULL OR char_length(btrim(clinical_migration_version)) > 0");
 
             tableBuilder.HasCheckConstraint(
+                "ck_tenant_provisioning_operations_clinical_key_evidence",
+                "(clinical_encryption_key_version IS NULL AND clinical_encryption_key_fingerprint IS NULL) OR (clinical_encryption_key_version IS NOT NULL AND clinical_encryption_key_version >= 1 AND clinical_encryption_key_version <= 4294967295 AND clinical_encryption_key_fingerprint IS NOT NULL AND octet_length(clinical_encryption_key_fingerprint) = 32)");
+
+            tableBuilder.HasCheckConstraint(
                 "ck_tenant_provisioning_operations_admin_acct_not_blank",
                 "initial_admin_account_id IS NULL OR char_length(btrim(initial_admin_account_id)) > 0");
         });
@@ -199,6 +203,17 @@ internal sealed class TenantProvisioningOperationConfiguration : IEntityTypeConf
         builder.Property(operation => operation.ClinicalMigrationVersion)
             .HasColumnName("clinical_migration_version")
             .HasMaxLength(TenantProvisioningOperation.TechnicalReferenceMaxLength);
+
+        builder.Property(operation => operation.ClinicalEncryptionKeyVersion)
+            .HasColumnName("clinical_encryption_key_version")
+            .HasColumnType("bigint")
+            .HasConversion(
+                version => version.HasValue ? (long?)version.Value : null,
+                value => value.HasValue ? (uint?)checked((uint)value.Value) : null);
+
+        builder.Property(operation => operation.ClinicalEncryptionKeyFingerprint)
+            .HasColumnName("clinical_encryption_key_fingerprint")
+            .HasColumnType("bytea");
 
         builder.Property(operation => operation.InitialAdminAccountId)
             .HasColumnName("initial_admin_account_id")

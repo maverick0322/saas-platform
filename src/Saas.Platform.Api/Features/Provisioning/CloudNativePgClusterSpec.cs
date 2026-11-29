@@ -132,6 +132,10 @@ internal static class CloudNativePgClusterSpec
         {
             ["instances"] = options.Instances,
             ["imageName"] = options.ImageName,
+            ["certificates"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["serverCASecret"] = options.ServerCaSecretName
+            },
             ["storage"] = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["storageClass"] = options.StorageClass,

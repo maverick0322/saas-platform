@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -88,13 +90,15 @@ public sealed class CloudNativePgServiceDatabasesTests
             "pg-test-rw.saas-tenant-databases.svc",
             5432,
             ServiceDatabaseTarget.Identity,
-            passwordA);
+            passwordA,
+            Path.Combine(TestTlsDirectory, "ca.crt"));
         var parsed = new NpgsqlConnectionStringBuilder(conn);
         Assert.Equal("pg-test-rw.saas-tenant-databases.svc", parsed.Host);
         Assert.Equal(5432, parsed.Port);
         Assert.Equal("identity", parsed.Database);
         Assert.Equal("identity_owner", parsed.Username);
-        Assert.Equal(SslMode.Require, parsed.SslMode);
+        Assert.Equal(SslMode.VerifyFull, parsed.SslMode);
+        Assert.Equal(Path.Combine(TestTlsDirectory, "ca.crt"), parsed.RootCertificate);
         Assert.True(ServiceDatabaseTarget.AreConnectionStringsEquivalent(conn, conn));
     }
 
@@ -229,7 +233,8 @@ public sealed class CloudNativePgServiceDatabasesTests
 
         Assert.Contains("Database=identity", identityDsn, StringComparison.Ordinal);
         Assert.Contains("Username=identity_owner", identityDsn, StringComparison.Ordinal);
-        Assert.Contains("SSL Mode=Require", identityDsn, StringComparison.Ordinal);
+        Assert.Contains("SSL Mode=VerifyFull", identityDsn, StringComparison.Ordinal);
+        Assert.Contains("Root Certificate=", identityDsn, StringComparison.Ordinal);
         Assert.Contains("Database=clinical", clinicalDsn, StringComparison.Ordinal);
         Assert.Contains("Username=clinical_owner", clinicalDsn, StringComparison.Ordinal);
 
@@ -814,6 +819,20 @@ public sealed class CloudNativePgServiceDatabasesTests
         Assert.False(string.IsNullOrWhiteSpace(summary));
     }
 
+    private static readonly string TestTlsDirectory = CreateTestTlsDirectory();
+
+    private static string CreateTestTlsDirectory()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"plat05c-unit-tls-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=vital-test-pg-ca", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+        File.WriteAllText(Path.Combine(directory, "ca.crt"), cert.ExportCertificatePem());
+        return directory;
+    }
+
     private static CloudNativePgOptions CreateEnabledOptions()
         => new()
         {
@@ -837,6 +856,11 @@ public sealed class CloudNativePgServiceDatabasesTests
                 {
                     Namespace = "saas-vital",
                     Name = "clinical-tenant-connections"
+                },
+                TlsTrust = new PostgreSqlTlsTrustOptions
+                {
+                    TrustDirectory = TestTlsDirectory,
+                    CommonCaFileName = "ca.crt"
                 }
             }
         };
@@ -891,7 +915,8 @@ public sealed class CloudNativePgServiceDatabasesTests
             "ClusterIsReady",
             1,
             pgHba,
-            $"{CloudNativePgClusterSpec.BuildClusterName(context.TenantId)}-rw");
+            $"{CloudNativePgClusterSpec.BuildClusterName(context.TenantId)}-rw",
+            options.ServerCaSecretName);
 
     private static JsonElement BuildDatabaseRoleJson(
         string name,
@@ -970,6 +995,7 @@ public sealed class CloudNativePgServiceDatabasesTests
         public bool PostLoginMatrixVerified { get; private set; }
 
         public Task<ServiceDatabaseSqlVerificationResult> VerifyPreLoginPgHbaEnforcementAsync(
+            Guid tenantId,
             string writeHost,
             int port,
             CancellationToken cancellationToken)
@@ -983,6 +1009,7 @@ public sealed class CloudNativePgServiceDatabasesTests
         }
 
         public Task<ServiceDatabaseSqlVerificationResult> RevokePublicConnectAndVerifyOwnerSessionAsync(
+            Guid tenantId,
             string writeHost,
             int port,
             ServiceDatabaseTarget target,
@@ -995,6 +1022,7 @@ public sealed class CloudNativePgServiceDatabasesTests
         }
 
         public Task<ServiceDatabaseSqlVerificationResult> VerifyPostLoginNegativeMatrixAsync(
+            Guid tenantId,
             string writeHost,
             int port,
             IReadOnlyDictionary<string, string> servicePasswords,
