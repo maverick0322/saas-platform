@@ -43,82 +43,15 @@ internal static class CloudNativePgClusterSpec
         string? @namespace,
         string? clusterName,
         string? uid,
-        out string technicalReference)
-    {
-        technicalReference = string.Empty;
-
-        if (string.IsNullOrWhiteSpace(@namespace)
-            || string.IsNullOrWhiteSpace(clusterName)
-            || string.IsNullOrWhiteSpace(uid))
-        {
-            return false;
-        }
-
-        var candidate = $"{@namespace.Trim()}/{clusterName.Trim()}@{uid.Trim()}";
-        if (candidate.Length > TenantProvisioningOperation.TechnicalReferenceMaxLength)
-        {
-            return false;
-        }
-
-        try
-        {
-            var sanitized = TenantProvisioningOperation.SanitizeTechnicalReference(candidate);
-            if (!string.Equals(sanitized, candidate, StringComparison.Ordinal))
-            {
-                return false;
-            }
-        }
-        catch (ArgumentException)
-        {
-            return false;
-        }
-
-        technicalReference = candidate;
-        return true;
-    }
+        out string technicalReference) =>
+        InfrastructureResourceReference.TryBuild(@namespace, clusterName, uid, out technicalReference);
 
     public static bool TryParseTechnicalReference(
         string? technicalReference,
         out string @namespace,
         out string clusterName,
-        out string uid)
-    {
-        @namespace = string.Empty;
-        clusterName = string.Empty;
-        uid = string.Empty;
-
-        if (string.IsNullOrWhiteSpace(technicalReference))
-        {
-            return false;
-        }
-
-        var slashIndex = technicalReference.IndexOf('/', StringComparison.Ordinal);
-        if (slashIndex <= 0)
-        {
-            return false;
-        }
-
-        var atIndex = technicalReference.IndexOf('@', slashIndex + 1);
-        if (atIndex <= slashIndex + 1 || atIndex >= technicalReference.Length - 1)
-        {
-            return false;
-        }
-
-        var parsedNs = technicalReference[..slashIndex];
-        var parsedName = technicalReference[(slashIndex + 1)..atIndex];
-        var parsedUid = technicalReference[(atIndex + 1)..];
-
-        if (!TryBuildTechnicalReference(parsedNs, parsedName, parsedUid, out var rebuilt)
-            || !string.Equals(rebuilt, technicalReference, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        @namespace = parsedNs;
-        clusterName = parsedName;
-        uid = parsedUid;
-        return true;
-    }
+        out string uid) =>
+        InfrastructureResourceReference.TryParse(technicalReference, out @namespace, out clusterName, out uid);
 
     public static IReadOnlyDictionary<string, object?> BuildClusterManifest(
         ProvisioningStageContext context,

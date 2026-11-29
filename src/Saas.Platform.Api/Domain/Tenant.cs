@@ -148,10 +148,21 @@ public sealed partial class Tenant
     }
 
     /// <summary>
-    /// Evalúa si la clínica cumple todas las condiciones obligatorias para transicionar a ACTIVA.
-    /// En PLAT-02A / PLAT-03A no ejecuta la transición efectiva; únicamente verifica invariantes de dominio.
+    /// Evalúa si la clínica cumple todas las condiciones obligatorias para transicionar a ACTIVA (PLAT-05D).
+    /// No muta el estado en memoria; la transición efectiva se realiza atómicamente en PostgreSQL.
     /// </summary>
     public bool CanActivate(
+        TenantActivationPrerequisites prerequisites,
+        out IReadOnlyList<TenantValidationError> unmetRequirements) =>
+        ValidateActivationPrerequisites(
+            OperationalState,
+            MaxActiveAccounts,
+            prerequisites,
+            out unmetRequirements);
+
+    internal static bool ValidateActivationPrerequisites(
+        TenantOperationalState operationalState,
+        int? maxActiveAccounts,
         TenantActivationPrerequisites prerequisites,
         out IReadOnlyList<TenantValidationError> unmetRequirements)
     {
@@ -159,57 +170,163 @@ public sealed partial class Tenant
 
         var failures = new List<TenantValidationError>();
 
-        if (OperationalState != TenantOperationalState.PendienteAdmin)
+        ValidateTenantStateAndQuota(operationalState, maxActiveAccounts, failures);
+        ValidateExecutionPreconditions(prerequisites, failures);
+        ValidateStageAndEvidencePrerequisites(prerequisites, failures);
+
+        unmetRequirements = failures;
+        return failures.Count == 0;
+    }
+
+    private static void ValidateTenantStateAndQuota(
+        TenantOperationalState operationalState,
+        int? maxActiveAccounts,
+        List<TenantValidationError> failures)
+    {
+        if (operationalState != TenantOperationalState.PendienteAdmin)
         {
             failures.Add(new TenantValidationError(
                 nameof(OperationalState),
-                "invalid_state",
+                "TENANT_NOT_PENDING_ADMIN",
                 $"Tenant must be in '{TenantOperationalStateExtensions.PendienteAdminCode}' state before activation."));
         }
 
-        if (MaxActiveAccounts is null or < MinMaxActiveAccounts)
+        if (maxActiveAccounts is null or < MinMaxActiveAccounts)
         {
             failures.Add(new TenantValidationError(
                 nameof(MaxActiveAccounts),
-                "prerequisite_not_confirmed",
+                "INVALID_TENANT_QUOTA",
                 $"A positive {nameof(MaxActiveAccounts)} quota (>= {MinMaxActiveAccounts}) must be configured before activation."));
         }
+    }
 
+    private static void ValidateExecutionPreconditions(
+        TenantActivationPrerequisites prerequisites,
+        List<TenantValidationError> failures)
+    {
+        if (!prerequisites.RealActivationEnabled)
+        {
+            failures.Add(new TenantValidationError(
+                nameof(TenantActivationPrerequisites.RealActivationEnabled),
+                "REAL_ACTIVATION_NOT_ENABLED",
+                "Effective tenant activation is disabled by configuration."));
+        }
+
+        if (!prerequisites.RealProvisioningAdaptersUsed)
+        {
+            failures.Add(new TenantValidationError(
+                nameof(TenantActivationPrerequisites.RealProvisioningAdaptersUsed),
+                "SIMULATED_EVIDENCE_REJECTED",
+                "Simulated provisioning evidence cannot activate a tenant."));
+        }
+    }
+
+    private static void ValidateStageAndEvidencePrerequisites(
+        TenantActivationPrerequisites prerequisites,
+        List<TenantValidationError> failures)
+    {
         if (!prerequisites.TenantDatabaseInstanceReady)
         {
             failures.Add(new TenantValidationError(
                 nameof(TenantActivationPrerequisites.TenantDatabaseInstanceReady),
-                "prerequisite_not_confirmed",
+                "INFRASTRUCTURE_STAGE_NOT_CONFIRMED",
                 "Dedicated tenant PostgreSQL instance readiness must be confirmed before activation."));
+        }
+
+        if (!IsValidInfrastructureReference(prerequisites.InfrastructureResourceRef))
+        {
+            failures.Add(new TenantValidationError(
+                nameof(TenantActivationPrerequisites.InfrastructureResourceRef),
+                "INVALID_INFRASTRUCTURE_REF",
+                "Valid confirmed InfrastructureResourceRef (namespace/cluster@uid) is required before activation."));
         }
 
         if (!prerequisites.ServiceDatabasesPrepared)
         {
             failures.Add(new TenantValidationError(
                 nameof(TenantActivationPrerequisites.ServiceDatabasesPrepared),
-                "prerequisite_not_confirmed",
-                "Required per-service databases and migrations must be confirmed before activation."));
+                "SERVICE_DATABASES_STAGE_NOT_CONFIRMED",
+                "Required per-service databases and roles must be confirmed before activation."));
+        }
+
+        if (!prerequisites.ClinicalPrepared)
+        {
+            failures.Add(new TenantValidationError(
+                nameof(TenantActivationPrerequisites.ClinicalPrepared),
+                "CLINICAL_STAGE_NOT_CONFIRMED",
+                "Clinical schema migrations and tenant readiness must be confirmed before activation."));
+        }
+
+        if (!IsValidTechnicalReference(prerequisites.ClinicalMigrationVersion))
+        {
+            failures.Add(new TenantValidationError(
+                nameof(TenantActivationPrerequisites.ClinicalMigrationVersion),
+                "INVALID_CLINICAL_MIGRATION_VERSION",
+                "Confirmed ClinicalMigrationVersion is required before activation."));
+        }
+
+        if (!HasValidClinicalEncryptionKeyEvidence(
+                prerequisites.ClinicalEncryptionKeyVersion,
+                prerequisites.ClinicalEncryptionKeyFingerprint))
+        {
+            failures.Add(new TenantValidationError(
+                nameof(TenantActivationPrerequisites.ClinicalEncryptionKeyFingerprint),
+                "MISSING_CLINICAL_KEY_EVIDENCE",
+                "Confirmed ClinicalEncryptionKeyVersion (>= 1) and 32-byte ClinicalEncryptionKeyFingerprint are required before activation."));
         }
 
         if (!prerequisites.IdentityInitialAdminReady)
         {
             failures.Add(new TenantValidationError(
                 nameof(TenantActivationPrerequisites.IdentityInitialAdminReady),
-                "prerequisite_not_confirmed",
-                "Identity initial clinic administrator provisioning must be confirmed READY before activation."));
+                "IDENTITY_STAGE_NOT_CONFIRMED",
+                "Identity initial clinic administrator provisioning must be confirmed before activation."));
         }
 
-        if (string.IsNullOrWhiteSpace(prerequisites.InitialAdminAccountId))
+        if (!IsValidNonEmptyUuid(prerequisites.InitialAdminAccountId))
         {
             failures.Add(new TenantValidationError(
                 nameof(TenantActivationPrerequisites.InitialAdminAccountId),
-                "prerequisite_not_confirmed",
-                "Confirmed InitialAdminAccountId from Identity is required before activation."));
+                "INVALID_INITIAL_ADMIN_ACCOUNT_ID",
+                "Confirmed non-empty UUID InitialAdminAccountId from Identity is required before activation."));
+        }
+    }
+
+    private static bool IsValidTechnicalReference(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
         }
 
-        unmetRequirements = failures;
-        return failures.Count == 0;
+        try
+        {
+            var sanitized = TenantProvisioningOperation.SanitizeTechnicalReference(value);
+            return !string.IsNullOrEmpty(sanitized);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
     }
+
+    private static bool IsValidInfrastructureReference(string? value) =>
+        InfrastructureResourceReference.IsValid(value);
+
+    private static bool HasValidClinicalEncryptionKeyEvidence(uint? version, byte[]? fingerprint)
+    {
+        if (version is null || version.Value < TenantProvisioningOperation.InitialClinicalEncryptionKeyVersion)
+        {
+            return false;
+        }
+
+        return fingerprint is { Length: TenantProvisioningOperation.ClinicalEncryptionKeyFingerprintLength };
+    }
+
+    private static bool IsValidNonEmptyUuid(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && Guid.TryParse(value.Trim(), out var parsed)
+        && parsed != Guid.Empty;
 
     public void UpdateAdministrativeName(string name, DateTimeOffset updatedAtUtc)
     {

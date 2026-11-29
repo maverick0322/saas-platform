@@ -23,6 +23,8 @@ public sealed class ProvisioningWorkerOptions
 
     public ProvisioningExecutionMode Mode { get; set; } = ProvisioningExecutionMode.Unconfigured;
 
+    public bool RealActivationEnabled { get; set; }
+
     public int MaxAutomaticRetries { get; set; } = 3;
 
     public int LeaseDurationSeconds { get; set; } = 60;
@@ -91,6 +93,12 @@ public sealed class ProvisioningWorkerOptions
         if (!Enum.IsDefined(Mode))
         {
             throw new InvalidOperationException("ProvisioningWorker:Mode must be a supported execution mode.");
+        }
+
+        if (RealActivationEnabled && Mode != ProvisioningExecutionMode.CloudNativePg)
+        {
+            throw new InvalidOperationException(
+                "ProvisioningWorker:RealActivationEnabled cannot be true when Mode is Unconfigured.");
         }
 
         var resolvedWorkerId = ResolveWorkerId();

@@ -181,8 +181,8 @@ Vectores de verificación independientes incorporados en [`ClinicalEncryptionKey
 ## 5. Handoff de dependencias para `Clinical` e `Identity`
 
 ### 5.1. `saas-clinical`
-- Implementar el servidor gRPC TLS según [`platform_clinical.proto`](contracts/proto/platform_clinical/v1/platform_clinical.proto) (`EnsureClinicalTenantReady`, puerto candidato `8093`, certificado con EKU `Server Authentication` y SAN válido).
-- Validar `x-internal-service-key` en tiempo constante (`>= 16` bytes), resolver conexión `VerifyFull` y clave `{tenantId:D}.v{encryption_key_version}.key`, verificar la huella SHA-256 usando la fórmula canónica exacta de `H-06` (`saas-vital/clinical/key-fingerprint/v1` + `0x00` + UUID 16B big-endian + `uint32` big-endian + clave AES 32B), ejecutar idempotente la migración del tenant y responder `READY`.
+- `saas-clinical` ya implementó el servidor gRPC TLS según [`platform_clinical.proto`](contracts/proto/platform_clinical/v1/platform_clinical.proto) (`EnsureClinicalTenantReady`, conciliación `CLINICAL-03-FIX`, PR #5) con coincidencia verificada de contrato (`f6f9c4b5acc71dc15a6a60d089a5dd401b9e9202`) y fórmula canónica de huella criptográfica `H-06`.
+- Pendiente para integración en vivo: despliegue coordinado con TLS (`Server Authentication` EKU y SAN válidos), `x-internal-service-key` constante (`>= 16` bytes), montaje del Secret `Opaque` de claves AES en solo lectura, PKI `/etc/saas/pki/postgresql/` para `VerifyFull` y acreditación previa del respaldo criptográfico (`H-04`).
 
 ### 5.2. `saas-identity`
 - El servidor `IdentityProvisioningService.ProvisionInitialClinicAdmin` (`platform_identity.proto` v1) ya existe en `saas-identity`, pero su despliegue actual escucha en `h2c` (puerto `8082` sin TLS) y aún no monta `/etc/saas/pki/postgresql/`.
@@ -219,5 +219,5 @@ Vectores de verificación independientes incorporados en [`ClinicalEncryptionKey
 
 ### 7.3. Riesgos residuales y bloqueos
 - **Bloqueo crítico (`H-04`):** respaldo criptográfico de la clave AES distribuida aún sin acreditar antes de integración real.
-- **Bloqueos interservicios:** `saas-clinical` aún no implementa `ClinicalProvisioningService.EnsureClinicalTenantReady`; `saas-identity` opera actualmente en `h2c` (`8082`) y sin montaje PKI `/etc/saas/pki/postgresql/` para `VerifyFull`; infraestructura `INFRA-PLAT-05C` pendiente.
+- **Bloqueos interservicios y de integración:** `saas-clinical` ya implementó `ClinicalProvisioningService.EnsureClinicalTenantReady` (`CLINICAL-03-FIX`, PR #5), pero permanece pendiente la integración real extremo a extremo; `saas-identity` requiere exponer su endpoint gRPC en TLS (`https://`) y montar PKI `/etc/saas/pki/postgresql/` para `VerifyFull`; infraestructura `INFRA-PLAT-05C` pendiente.
 - **Entorno host:** compilación y pruebas `.NET 10` ejecutadas en contenedor oficial `mcr.microsoft.com/dotnet/sdk:10.0.402-noble` porque el host Windows local dispone de SDK `.NET 9.0.306`.
