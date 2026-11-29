@@ -1,3 +1,4 @@
+using System.Data;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Saas.Platform.Api.Domain;
@@ -91,7 +92,8 @@ public enum ResumeProvisioningOperationOutcome
     AlreadyResumedOrNoPendingStage = 4,
     ActiveLease = 5,
     AttemptBudgetExhausted = 6,
-    NextStageAdapterNotConfigured = 7
+    NextStageAdapterNotConfigured = 7,
+    ActivationPrerequisitesUnmet = 8
 }
 
 public sealed record ResumeProvisioningOperationResult(
@@ -586,6 +588,556 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
+    public Task<TenantActivationResult> TryCompleteAndActivateTenantAsync(
+        ProvisioningLeaseToken token,
+        Guid expectedTenantId,
+        DateTimeOffset utcNow,
+        bool realProvisioningAdaptersUsed,
+        bool realActivationEnabled,
+        CancellationToken cancellationToken) =>
+        TryCompleteAndActivateTenantAsync(
+            token,
+            expectedTenantId,
+            utcNow,
+            realProvisioningAdaptersUsed,
+            realActivationEnabled,
+            cancellationToken,
+            beforeCommitHook: null,
+            commitOverride: null);
+
+    internal async Task<TenantActivationResult> TryCompleteAndActivateTenantAsync(
+        ProvisioningLeaseToken token,
+        Guid expectedTenantId,
+        DateTimeOffset utcNow,
+        bool realProvisioningAdaptersUsed,
+        bool realActivationEnabled,
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? beforeCommitHook,
+        Func<NpgsqlTransaction, CancellationToken, Task>? commitOverride = null)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        var nowUtc = utcNow.ToUniversalTime();
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+
+        try
+        {
+            // Orden determinístico de bloqueos (operation -> tenant) para prevenir deadlocks.
+            var opRow = await LockOperationForActivationAsync(connection, transaction, token.OperationId, cancellationToken);
+            if (opRow is null)
+            {
+                await SafeRollbackAsync(transaction);
+                return TenantActivationResult.IncompatibleState(
+                    "OPERATION_NOT_FOUND",
+                    "Provisioning operation was not found during final activation.");
+            }
+
+            if (opRow.TenantId != expectedTenantId)
+            {
+                await SafeRollbackAsync(transaction);
+                return TenantActivationResult.IncompatibleState(
+                    "TENANT_OPERATION_MISMATCH",
+                    "Provisioning operation does not belong to the expected tenant.");
+            }
+
+            var tenantRow = await LockTenantForActivationAsync(connection, transaction, opRow.TenantId, cancellationToken);
+            if (tenantRow is null)
+            {
+                await SafeRollbackAsync(transaction);
+                return TenantActivationResult.IncompatibleState(
+                    "TENANT_NOT_FOUND",
+                    "Tenant record was not found during final activation.");
+            }
+
+            var validationOutcome = EvaluateActivationLockState(
+                opRow,
+                tenantRow,
+                token,
+                nowUtc,
+                realProvisioningAdaptersUsed,
+                realActivationEnabled);
+
+            if (validationOutcome is not null)
+            {
+                await SafeRollbackAsync(transaction);
+                return validationOutcome;
+            }
+
+            var tenantActivated = await UpdateTenantActiveAsync(
+                connection,
+                transaction,
+                tenantRow.TenantId,
+                nowUtc,
+                cancellationToken);
+
+            if (!tenantActivated)
+            {
+                await SafeRollbackAsync(transaction);
+                return TenantActivationResult.IncompatibleState(
+                    "TENANT_ACTIVATION_CONDITION_FAILED",
+                    "Tenant row could not transition atomically from PENDIENTE_ADMIN to ACTIVA.");
+            }
+
+            var operationCompleted = await UpdateOperationCompletedAsync(
+                connection,
+                transaction,
+                token,
+                tenantRow.TenantId,
+                nowUtc,
+                cancellationToken);
+
+            if (!operationCompleted)
+            {
+                await SafeRollbackAsync(transaction);
+                return TenantActivationResult.LeaseLost();
+            }
+
+            if (beforeCommitHook is not null)
+            {
+                await beforeCommitHook(cancellationToken);
+            }
+
+            return await CommitActivationTransactionAsync(
+                transaction,
+                token.OperationId,
+                expectedTenantId,
+                nowUtc,
+                commitOverride,
+                cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            await SafeRollbackAsync(transaction);
+            throw;
+        }
+        catch (PostgresException ex) when (IsTransientPostgresFailure(ex))
+        {
+            await SafeRollbackAsync(transaction);
+            return TenantActivationResult.TransientFailure(
+                "ACTIVATION_TRANSIENT_FAILURE",
+                $"Transient PostgreSQL conflict ({ex.SqlState}) during tenant activation; safe to retry.");
+        }
+        catch (PostgresException ex)
+        {
+            await SafeRollbackAsync(transaction);
+            return TenantActivationResult.IncompatibleState(
+                "ACTIVATION_DB_CONSTRAINT_CONFLICT",
+                $"PostgreSQL rejected tenant activation ({ex.SqlState}).");
+        }
+        catch (NpgsqlException)
+        {
+            await SafeRollbackAsync(transaction);
+            return TenantActivationResult.TransientFailure(
+                "ACTIVATION_TRANSIENT_FAILURE",
+                "PostgreSQL connection error before committing tenant activation; safe to retry.");
+        }
+        catch (TimeoutException)
+        {
+            await SafeRollbackAsync(transaction);
+            return TenantActivationResult.TransientFailure(
+                "ACTIVATION_TRANSIENT_FAILURE",
+                "Database timeout before committing tenant activation; safe to retry.");
+        }
+        catch (IOException)
+        {
+            await SafeRollbackAsync(transaction);
+            return TenantActivationResult.TransientFailure(
+                "ACTIVATION_TRANSIENT_FAILURE",
+                "I/O failure before committing tenant activation; safe to retry.");
+        }
+        catch (Exception)
+        {
+            await SafeRollbackAsync(transaction);
+            return TenantActivationResult.TransientFailure(
+                "ACTIVATION_PRECOMMIT_ABORTED",
+                "Activation transaction aborted prior to commit; database state rolled back cleanly.");
+        }
+    }
+
+    private async Task<TenantActivationResult> CommitActivationTransactionAsync(
+        NpgsqlTransaction transaction,
+        Guid operationId,
+        Guid expectedTenantId,
+        DateTimeOffset nowUtc,
+        Func<NpgsqlTransaction, CancellationToken, Task>? commitOverride,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (commitOverride is not null)
+            {
+                await commitOverride(transaction, cancellationToken);
+            }
+            else
+            {
+                await transaction.CommitAsync(cancellationToken);
+            }
+
+            return TenantActivationResult.Activated(nowUtc);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (PostgresException ex)
+        {
+            await SafeRollbackAsync(transaction);
+            return IsTransientPostgresFailure(ex)
+                ? await InspectActivationOutcomeAfterUncertainCommitAsync(operationId, expectedTenantId, cancellationToken)
+                : TenantActivationResult.IncompatibleState(
+                    "ACTIVATION_DB_CONSTRAINT_CONFLICT",
+                    $"PostgreSQL rejected commit of tenant activation ({ex.SqlState}).");
+        }
+        catch (NpgsqlException)
+        {
+            return await InspectActivationOutcomeAfterUncertainCommitAsync(operationId, expectedTenantId, cancellationToken);
+        }
+        catch (TimeoutException)
+        {
+            return await InspectActivationOutcomeAfterUncertainCommitAsync(operationId, expectedTenantId, cancellationToken);
+        }
+        catch (IOException)
+        {
+            return await InspectActivationOutcomeAfterUncertainCommitAsync(operationId, expectedTenantId, cancellationToken);
+        }
+    }
+
+    internal async Task<TenantActivationResult> InspectActivationOutcomeAfterUncertainCommitAsync(
+        Guid operationId,
+        Guid expectedTenantId,
+        CancellationToken cancellationToken)
+    {
+        const string inspectSql = """
+            SELECT op.tenant_id,
+                   op.status,
+                   op.completed_at_utc,
+                   t.operational_state
+            FROM platform.tenant_provisioning_operations AS op
+            INNER JOIN platform.tenants AS t ON t.id = op.tenant_id
+            WHERE op.id = @operationId;
+            """;
+
+        try
+        {
+            await using var freshConnection = new NpgsqlConnection(_connectionString);
+            await freshConnection.OpenAsync(cancellationToken);
+
+            await using var command = new NpgsqlCommand(inspectSql, freshConnection);
+            command.Parameters.AddWithValue("operationId", operationId);
+
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return TenantActivationResult.IncompatibleState(
+                    "OPERATION_NOT_FOUND",
+                    "Provisioning operation could not be located when verifying uncertain commit.");
+            }
+
+            var tenantId = reader.GetGuid(0);
+            var status = ProvisioningOperationStatusExtensions.ParseCode(reader.GetString(1));
+            var completedAtUtc = reader.IsDBNull(2) ? (DateTimeOffset?)null : reader.GetFieldValue<DateTimeOffset>(2);
+            var operationalState = TenantOperationalStateExtensions.ParseCode(reader.GetString(3));
+
+            if (tenantId != expectedTenantId)
+            {
+                return TenantActivationResult.IncompatibleState(
+                    "TENANT_OPERATION_MISMATCH",
+                    "Provisioning operation tenant mismatch observed while verifying uncertain commit.");
+            }
+
+            if (status == ProvisioningOperationStatus.Completed
+                && operationalState == TenantOperationalState.Activa
+                && completedAtUtc.HasValue)
+            {
+                return TenantActivationResult.AlreadyCompleted(completedAtUtc.Value);
+            }
+
+            if (status != ProvisioningOperationStatus.Completed
+                && operationalState == TenantOperationalState.PendienteAdmin)
+            {
+                return TenantActivationResult.TransientFailure(
+                    "ACTIVATION_COMMIT_NOT_PERSISTED",
+                    "Verified on a fresh connection that atomic activation did not commit; safe to retry activation without re-running confirmed stages.");
+            }
+
+            return TenantActivationResult.IncompatibleState(
+                "INCONSISTENT_ACTIVATION_STATE",
+                $"Inconsistent durable state observed after uncertain commit (TenantState={operationalState.ToCode()}, OperationStatus={status.ToCode()}).");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (NpgsqlException)
+        {
+            return BuildUncertainCommitResult();
+        }
+        catch (TimeoutException)
+        {
+            return BuildUncertainCommitResult();
+        }
+        catch (IOException)
+        {
+            return BuildUncertainCommitResult();
+        }
+    }
+
+    private static TenantActivationResult BuildUncertainCommitResult() =>
+        TenantActivationResult.UncertainCommit(
+            "ACTIVATION_UNCERTAIN_COMMIT",
+            "Outcome of atomic tenant activation commit could not be verified due to connection failure; verification retry scheduled without duplicating stages.");
+
+    private static async Task<LockedActivationOperationRow?> LockOperationForActivationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid operationId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT tenant_id,
+                   status,
+                   completed_at_utc,
+                   lease_owner,
+                   lease_until_utc,
+                   lease_version,
+                   infrastructure_stage_state,
+                   service_databases_stage_state,
+                   clinical_stage_state,
+                   identity_stage_state,
+                   infrastructure_resource_ref,
+                   clinical_migration_version,
+                   clinical_encryption_key_version,
+                   clinical_encryption_key_fingerprint,
+                   initial_admin_account_id
+            FROM platform.tenant_provisioning_operations
+            WHERE id = @operationId
+            FOR UPDATE;
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("operationId", operationId);
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        return new LockedActivationOperationRow(
+            TenantId: reader.GetGuid(0),
+            Status: ProvisioningOperationStatusExtensions.ParseCode(reader.GetString(1)),
+            CompletedAtUtc: reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2),
+            LeaseOwner: reader.IsDBNull(3) ? null : reader.GetString(3),
+            LeaseUntilUtc: reader.IsDBNull(4) ? null : reader.GetFieldValue<DateTimeOffset>(4),
+            LeaseVersion: reader.GetInt64(5),
+            InfrastructureStageState: ProvisioningStageStateExtensions.ParseCode(reader.GetString(6)),
+            ServiceDatabasesStageState: ProvisioningStageStateExtensions.ParseCode(reader.GetString(7)),
+            ClinicalStageState: ProvisioningStageStateExtensions.ParseCode(reader.GetString(8)),
+            IdentityStageState: ProvisioningStageStateExtensions.ParseCode(reader.GetString(9)),
+            InfrastructureResourceRef: reader.IsDBNull(10) ? null : reader.GetString(10),
+            ClinicalMigrationVersion: reader.IsDBNull(11) ? null : reader.GetString(11),
+            ClinicalEncryptionKeyVersion: reader.IsDBNull(12) ? null : checked((uint)reader.GetInt64(12)),
+            ClinicalEncryptionKeyFingerprint: reader.IsDBNull(13) ? null : reader.GetFieldValue<byte[]>(13),
+            InitialAdminAccountId: reader.IsDBNull(14) ? null : reader.GetString(14));
+    }
+
+    private static async Task<LockedActivationTenantRow?> LockTenantForActivationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid tenantId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT id,
+                   operational_state,
+                   max_active_accounts
+            FROM platform.tenants
+            WHERE id = @tenantId
+            FOR UPDATE;
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("tenantId", tenantId);
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        return new LockedActivationTenantRow(
+            TenantId: reader.GetGuid(0),
+            OperationalState: TenantOperationalStateExtensions.ParseCode(reader.GetString(1)),
+            MaxActiveAccounts: reader.IsDBNull(2) ? null : reader.GetInt32(2));
+    }
+
+    private static TenantActivationResult? EvaluateActivationLockState(
+        LockedActivationOperationRow opRow,
+        LockedActivationTenantRow tenantRow,
+        ProvisioningLeaseToken token,
+        DateTimeOffset nowUtc,
+        bool realProvisioningAdaptersUsed,
+        bool realActivationEnabled)
+    {
+        if (opRow.Status == ProvisioningOperationStatus.Completed
+            && tenantRow.OperationalState == TenantOperationalState.Activa
+            && opRow.CompletedAtUtc.HasValue)
+        {
+            return TenantActivationResult.AlreadyCompleted(opRow.CompletedAtUtc.Value);
+        }
+
+        if (opRow.Status == ProvisioningOperationStatus.Completed
+            || tenantRow.OperationalState == TenantOperationalState.Activa)
+        {
+            return TenantActivationResult.IncompatibleState(
+                "INCONSISTENT_ACTIVATION_STATE",
+                $"Tenant '{tenantRow.OperationalState.ToCode()}' and operation '{opRow.Status.ToCode()}' are incoherent for activation.");
+        }
+
+        if (opRow.Status != ProvisioningOperationStatus.InProgress
+            || !string.Equals(opRow.LeaseOwner, token.LeaseOwner, StringComparison.Ordinal)
+            || opRow.LeaseVersion != token.LeaseVersion
+            || !opRow.LeaseUntilUtc.HasValue
+            || opRow.LeaseUntilUtc.Value <= nowUtc)
+        {
+            return TenantActivationResult.LeaseLost();
+        }
+
+        // H-04 integration seam: ratified clinical key backup confirmation will plug into
+        // TenantActivationPrerequisites / ValidateActivationPrerequisites right alongside key evidence.
+        var prerequisites = new TenantActivationPrerequisites(
+            TenantDatabaseInstanceReady: opRow.InfrastructureStageState == ProvisioningStageState.Confirmed,
+            InfrastructureResourceRef: opRow.InfrastructureResourceRef,
+            ServiceDatabasesPrepared: opRow.ServiceDatabasesStageState == ProvisioningStageState.Confirmed,
+            ClinicalPrepared: opRow.ClinicalStageState == ProvisioningStageState.Confirmed,
+            ClinicalMigrationVersion: opRow.ClinicalMigrationVersion,
+            ClinicalEncryptionKeyVersion: opRow.ClinicalEncryptionKeyVersion,
+            ClinicalEncryptionKeyFingerprint: opRow.ClinicalEncryptionKeyFingerprint,
+            IdentityInitialAdminReady: opRow.IdentityStageState == ProvisioningStageState.Confirmed,
+            InitialAdminAccountId: opRow.InitialAdminAccountId,
+            RealProvisioningAdaptersUsed: realProvisioningAdaptersUsed,
+            RealActivationEnabled: realActivationEnabled);
+
+        if (!Tenant.ValidateActivationPrerequisites(
+                tenantRow.OperationalState,
+                tenantRow.MaxActiveAccounts,
+                prerequisites,
+                out var unmetRequirements))
+        {
+            var primaryError = unmetRequirements[0];
+            return TenantActivationResult.PrerequisiteUnmet(primaryError.Code, primaryError.Message);
+        }
+
+        return null;
+    }
+
+    private static async Task<bool> UpdateTenantActiveAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid tenantId,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE platform.tenants
+            SET operational_state = 'ACTIVA',
+                updated_at_utc = @utcNow,
+                concurrency_stamp = @concurrencyStamp
+            WHERE id = @tenantId
+              AND operational_state = 'PENDIENTE_ADMIN'
+              AND max_active_accounts >= 1;
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("tenantId", tenantId);
+        command.Parameters.AddWithValue("utcNow", nowUtc);
+        command.Parameters.AddWithValue("concurrencyStamp", Guid.NewGuid());
+
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    private static async Task<bool> UpdateOperationCompletedAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        ProvisioningLeaseToken token,
+        Guid tenantId,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE platform.tenant_provisioning_operations
+            SET status = 'COMPLETED',
+                completed_at_utc = @utcNow,
+                updated_at_utc = @utcNow,
+                lease_owner = NULL,
+                lease_until_utc = NULL,
+                next_attempt_at_utc = NULL,
+                manual_intervention_required = FALSE,
+                last_error_code = NULL,
+                last_error_summary = NULL,
+                concurrency_stamp = @concurrencyStamp
+            WHERE id = @id
+              AND tenant_id = @tenantId
+              AND status = 'IN_PROGRESS'
+              AND lease_owner = @leaseOwner
+              AND lease_version = @leaseVersion
+              AND lease_until_utc > @utcNow;
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        AddFenceParameters(command, token, nowUtc);
+        command.Parameters.AddWithValue("tenantId", tenantId);
+
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    private static bool IsTransientPostgresFailure(PostgresException exception) =>
+        exception.IsTransient
+        || exception.SqlState is PostgresErrorCodes.SerializationFailure
+            or PostgresErrorCodes.DeadlockDetected
+            or PostgresErrorCodes.LockNotAvailable;
+
+    private static async Task SafeRollbackAsync(NpgsqlTransaction transaction)
+    {
+        try
+        {
+            await transaction.RollbackAsync(CancellationToken.None);
+        }
+        catch (PostgresException)
+        {
+        }
+        catch (NpgsqlException)
+        {
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    private sealed record LockedActivationOperationRow(
+        Guid TenantId,
+        ProvisioningOperationStatus Status,
+        DateTimeOffset? CompletedAtUtc,
+        string? LeaseOwner,
+        DateTimeOffset? LeaseUntilUtc,
+        long LeaseVersion,
+        ProvisioningStageState InfrastructureStageState,
+        ProvisioningStageState ServiceDatabasesStageState,
+        ProvisioningStageState ClinicalStageState,
+        ProvisioningStageState IdentityStageState,
+        string? InfrastructureResourceRef,
+        string? ClinicalMigrationVersion,
+        uint? ClinicalEncryptionKeyVersion,
+        byte[]? ClinicalEncryptionKeyFingerprint,
+        string? InitialAdminAccountId);
+
+    private sealed record LockedActivationTenantRow(
+        Guid TenantId,
+        TenantOperationalState OperationalState,
+        int? MaxActiveAccounts);
+
     private static void AddFenceParameters(NpgsqlCommand command, ProvisioningLeaseToken token, DateTimeOffset utcNow)
     {
         command.Parameters.AddWithValue("id", token.OperationId);
@@ -636,7 +1188,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         DateTimeOffset utcNow,
         int maxTotalAttempts,
         Func<ProvisioningStage, bool> isStageSupported,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool realActivationEnabled = false)
     {
         if (operationId == Guid.Empty)
         {
@@ -649,82 +1202,93 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         ArgumentNullException.ThrowIfNull(isStageSupported);
 
         var nowUtc = utcNow.ToUniversalTime();
-        var supportsInfrastructure = isStageSupported(ProvisioningStage.InfrastructureInstance);
-        var supportsServiceDatabases = isStageSupported(ProvisioningStage.ServiceDatabases);
-        var supportsClinical = isStageSupported(ProvisioningStage.ClinicalPreparation);
-        var supportsIdentity = isStageSupported(ProvisioningStage.IdentityPreparation);
 
-        const string resumeSql = """
-            UPDATE platform.tenant_provisioning_operations AS op
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+
+        var row = await LockOperationForResumptionAsync(connection, transaction, operationId, cancellationToken);
+        if (row is null)
+        {
+            await SafeRollbackAsync(transaction);
+            return new ResumeProvisioningOperationResult(
+                ResumeProvisioningOperationOutcome.NotFound,
+                operationId,
+                Summary: "Provisioning operation was not found.");
+        }
+
+        var rejection = EvaluateResumptionEligibility(
+            operationId,
+            row,
+            nowUtc,
+            maxTotalAttempts,
+            isStageSupported,
+            realActivationEnabled);
+
+        if (rejection is not null)
+        {
+            await SafeRollbackAsync(transaction);
+            return rejection;
+        }
+
+        const string requeueSql = """
+            UPDATE platform.tenant_provisioning_operations
             SET manual_intervention_required = FALSE,
                 next_attempt_at_utc = @utcNow,
                 last_error_code = NULL,
                 last_error_summary = NULL,
                 updated_at_utc = @utcNow,
                 concurrency_stamp = @concurrencyStamp
-            FROM platform.tenants AS t
-            WHERE op.id = @operationId
-              AND t.id = op.tenant_id
-              AND t.operational_state = 'PENDIENTE_ADMIN'
-              AND op.status = 'FAILED_RETRYABLE'
-              AND op.manual_intervention_required = TRUE
-              AND op.last_error_code = 'ADAPTER_NOT_CONFIGURED'
-              AND op.lease_owner IS NULL
-              AND (op.lease_until_utc IS NULL OR op.lease_until_utc <= @utcNow)
-              AND op.attempt_count < @maxTotalAttempts
-              AND CASE
-                    WHEN op.infrastructure_stage_state <> 'CONFIRMED' THEN @supportsInfrastructure
-                    WHEN op.service_databases_stage_state <> 'CONFIRMED' THEN @supportsServiceDatabases
-                    WHEN op.clinical_stage_state <> 'CONFIRMED' THEN @supportsClinical
-                    WHEN op.identity_stage_state <> 'CONFIRMED' THEN @supportsIdentity
-                    ELSE FALSE
-                  END
-            RETURNING op.tenant_id,
-                      op.attempt_count,
-                      op.infrastructure_stage_state,
-                      op.service_databases_stage_state,
-                      op.clinical_stage_state,
-                      op.identity_stage_state;
+            WHERE id = @operationId
+              AND status = 'FAILED_RETRYABLE'
+              AND manual_intervention_required = TRUE
+              AND lease_owner IS NULL;
             """;
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-
-        await using (var command = new NpgsqlCommand(resumeSql, connection))
+        await using (var updateCommand = new NpgsqlCommand(requeueSql, connection, transaction))
         {
-            command.Parameters.AddWithValue("operationId", operationId);
-            command.Parameters.AddWithValue("utcNow", nowUtc);
-            command.Parameters.AddWithValue("concurrencyStamp", Guid.NewGuid());
-            command.Parameters.AddWithValue("maxTotalAttempts", maxTotalAttempts);
-            command.Parameters.AddWithValue("supportsInfrastructure", supportsInfrastructure);
-            command.Parameters.AddWithValue("supportsServiceDatabases", supportsServiceDatabases);
-            command.Parameters.AddWithValue("supportsClinical", supportsClinical);
-            command.Parameters.AddWithValue("supportsIdentity", supportsIdentity);
+            updateCommand.Parameters.AddWithValue("operationId", operationId);
+            updateCommand.Parameters.AddWithValue("utcNow", nowUtc);
+            updateCommand.Parameters.AddWithValue("concurrencyStamp", Guid.NewGuid());
 
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken))
+            if (await updateCommand.ExecuteNonQueryAsync(cancellationToken) != 1)
             {
-                var tenantId = reader.GetGuid(0);
-                var attemptCount = reader.GetInt32(1);
-                var nextStage = ResolveNextStageFromCodes(
-                    reader.GetString(2),
-                    reader.GetString(3),
-                    reader.GetString(4),
-                    reader.GetString(5));
-
+                await SafeRollbackAsync(transaction);
                 return new ResumeProvisioningOperationResult(
-                    ResumeProvisioningOperationOutcome.Resumed,
+                    ResumeProvisioningOperationOutcome.InvalidStatusOrReason,
                     operationId,
-                    tenantId,
-                    nextStage,
-                    attemptCount,
-                    $"Operation re-queued for ordinary worker acquisition at stage '{nextStage?.ToCode()}'.");
+                    row.TenantId,
+                    row.NextStage,
+                    row.AttemptCount,
+                    "Operation state changed concurrently during controlled resumption.");
             }
         }
 
-        const string inspectSql = """
+        await transaction.CommitAsync(cancellationToken);
+
+        var resumedSummary = row.NextStage is { } next
+            ? $"Operation re-queued for ordinary worker acquisition at stage '{next.ToCode()}'."
+            : "Operation re-queued for ordinary worker acquisition to execute final atomic tenant activation.";
+
+        return new ResumeProvisioningOperationResult(
+            ResumeProvisioningOperationOutcome.Resumed,
+            operationId,
+            row.TenantId,
+            row.NextStage,
+            row.AttemptCount,
+            resumedSummary);
+    }
+
+    private static async Task<LockedResumptionRow?> LockOperationForResumptionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid operationId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
             SELECT op.tenant_id,
                    t.operational_state,
+                   t.max_active_accounts,
                    op.status,
                    op.manual_intervention_required,
                    op.last_error_code,
@@ -735,139 +1299,218 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                    op.service_databases_stage_state,
                    op.clinical_stage_state,
                    op.identity_stage_state,
-                   op.next_attempt_at_utc
+                   op.next_attempt_at_utc,
+                   op.infrastructure_resource_ref,
+                   op.clinical_migration_version,
+                   op.clinical_encryption_key_version,
+                   op.clinical_encryption_key_fingerprint,
+                   op.initial_admin_account_id
             FROM platform.tenant_provisioning_operations AS op
             INNER JOIN platform.tenants AS t ON t.id = op.tenant_id
-            WHERE op.id = @operationId;
+            WHERE op.id = @operationId
+            FOR UPDATE OF op;
             """;
 
-        await using var inspectCommand = new NpgsqlCommand(inspectSql, connection);
-        inspectCommand.Parameters.AddWithValue("operationId", operationId);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("operationId", operationId);
 
-        await using var inspectReader = await inspectCommand.ExecuteReaderAsync(cancellationToken);
-        if (!await inspectReader.ReadAsync(cancellationToken))
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
         {
-            return new ResumeProvisioningOperationResult(
-                ResumeProvisioningOperationOutcome.NotFound,
-                operationId,
-                Summary: "Provisioning operation was not found.");
+            return null;
         }
 
-        var existingTenantId = inspectReader.GetGuid(0);
-        var operationalState = inspectReader.GetString(1);
-        var status = inspectReader.GetString(2);
-        var manualIntervention = inspectReader.GetBoolean(3);
-        var lastErrorCode = inspectReader.IsDBNull(4) ? null : inspectReader.GetString(4);
-        var leaseOwner = inspectReader.IsDBNull(5) ? null : inspectReader.GetString(5);
-        var leaseUntil = inspectReader.IsDBNull(6) ? (DateTimeOffset?)null : inspectReader.GetFieldValue<DateTimeOffset>(6);
-        var attempts = inspectReader.GetInt32(7);
-        var existingNextStage = ResolveNextStageFromCodes(
-            inspectReader.GetString(8),
-            inspectReader.GetString(9),
-            inspectReader.GetString(10),
-            inspectReader.GetString(11));
-        var nextAttemptAt = inspectReader.IsDBNull(12) ? (DateTimeOffset?)null : inspectReader.GetFieldValue<DateTimeOffset>(12);
+        var infraState = reader.GetString(9);
+        var dbState = reader.GetString(10);
+        var clinicalState = reader.GetString(11);
+        var identityState = reader.GetString(12);
 
-        if (!string.Equals(operationalState, TenantOperationalStateExtensions.PendienteAdminCode, StringComparison.Ordinal))
+        return new LockedResumptionRow(
+            TenantId: reader.GetGuid(0),
+            OperationalState: reader.GetString(1),
+            MaxActiveAccounts: reader.IsDBNull(2) ? null : reader.GetInt32(2),
+            Status: reader.GetString(3),
+            ManualInterventionRequired: reader.GetBoolean(4),
+            LastErrorCode: reader.IsDBNull(5) ? null : reader.GetString(5),
+            LeaseOwner: reader.IsDBNull(6) ? null : reader.GetString(6),
+            LeaseUntilUtc: reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7),
+            AttemptCount: reader.GetInt32(8),
+            NextStage: ResolveNextStageFromCodes(infraState, dbState, clinicalState, identityState),
+            NextAttemptAtUtc: reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
+            InfrastructureResourceRef: reader.IsDBNull(14) ? null : reader.GetString(14),
+            ClinicalMigrationVersion: reader.IsDBNull(15) ? null : reader.GetString(15),
+            ClinicalEncryptionKeyVersion: reader.IsDBNull(16) ? null : checked((uint)reader.GetInt64(16)),
+            ClinicalEncryptionKeyFingerprint: reader.IsDBNull(17) ? null : reader.GetFieldValue<byte[]>(17),
+            InitialAdminAccountId: reader.IsDBNull(18) ? null : reader.GetString(18));
+    }
+
+    private static ResumeProvisioningOperationResult? EvaluateResumptionEligibility(
+        Guid operationId,
+        LockedResumptionRow row,
+        DateTimeOffset nowUtc,
+        int maxTotalAttempts,
+        Func<ProvisioningStage, bool> isStageSupported,
+        bool realActivationEnabled)
+    {
+        if (!string.Equals(row.OperationalState, TenantOperationalStateExtensions.PendienteAdminCode, StringComparison.Ordinal))
         {
             return new ResumeProvisioningOperationResult(
                 ResumeProvisioningOperationOutcome.TenantNotPendingAdmin,
                 operationId,
-                existingTenantId,
-                existingNextStage,
-                attempts,
-                $"Tenant operational state '{operationalState}' is not eligible for resumption.");
+                row.TenantId,
+                row.NextStage,
+                row.AttemptCount,
+                $"Tenant operational state '{row.OperationalState}' is not eligible for resumption.");
         }
 
-        if (leaseOwner is not null || (leaseUntil.HasValue && leaseUntil.Value > nowUtc)
-            || string.Equals(status, ProvisioningOperationStatusExtensions.InProgressCode, StringComparison.Ordinal))
+        if (row.LeaseOwner is not null
+            || (row.LeaseUntilUtc.HasValue && row.LeaseUntilUtc.Value > nowUtc)
+            || string.Equals(row.Status, ProvisioningOperationStatusExtensions.InProgressCode, StringComparison.Ordinal))
         {
             return new ResumeProvisioningOperationResult(
                 ResumeProvisioningOperationOutcome.ActiveLease,
                 operationId,
-                existingTenantId,
-                existingNextStage,
-                attempts,
+                row.TenantId,
+                row.NextStage,
+                row.AttemptCount,
                 "Operation currently has an active lease or is in progress.");
         }
 
-        if (existingNextStage is null)
+        if (string.Equals(row.Status, ProvisioningOperationStatusExtensions.FailedRetryableCode, StringComparison.Ordinal)
+            && !row.ManualInterventionRequired
+            && row.NextAttemptAtUtc.HasValue)
         {
             return new ResumeProvisioningOperationResult(
                 ResumeProvisioningOperationOutcome.AlreadyResumedOrNoPendingStage,
                 operationId,
-                existingTenantId,
-                null,
-                attempts,
-                "All provisioning stages are already confirmed.");
-        }
-
-        if (string.Equals(status, ProvisioningOperationStatusExtensions.FailedRetryableCode, StringComparison.Ordinal)
-            && !manualIntervention
-            && nextAttemptAt.HasValue)
-        {
-            return new ResumeProvisioningOperationResult(
-                ResumeProvisioningOperationOutcome.AlreadyResumedOrNoPendingStage,
-                operationId,
-                existingTenantId,
-                existingNextStage,
-                attempts,
+                row.TenantId,
+                row.NextStage,
+                row.AttemptCount,
                 "Operation is already scheduled for worker acquisition.");
         }
 
-        if (!string.Equals(status, ProvisioningOperationStatusExtensions.FailedRetryableCode, StringComparison.Ordinal)
-            || !string.Equals(lastErrorCode, "ADAPTER_NOT_CONFIGURED", StringComparison.Ordinal))
+        if (!string.Equals(row.Status, ProvisioningOperationStatusExtensions.FailedRetryableCode, StringComparison.Ordinal)
+            || !row.ManualInterventionRequired)
         {
             return new ResumeProvisioningOperationResult(
                 ResumeProvisioningOperationOutcome.InvalidStatusOrReason,
                 operationId,
-                existingTenantId,
-                existingNextStage,
-                attempts,
-                $"Operation status '{status}' and reason '{lastErrorCode ?? "NONE"}' are not eligible for controlled adapter resumption.");
+                row.TenantId,
+                row.NextStage,
+                row.AttemptCount,
+                $"Operation status '{row.Status}' and reason '{row.LastErrorCode ?? "NONE"}' are not eligible for controlled resumption.");
         }
 
-        if (!manualIntervention)
-        {
-            return new ResumeProvisioningOperationResult(
-                ResumeProvisioningOperationOutcome.AlreadyResumedOrNoPendingStage,
-                operationId,
-                existingTenantId,
-                existingNextStage,
-                attempts,
-                "Operation is already scheduled for worker acquisition.");
-        }
-
-        if (attempts >= maxTotalAttempts)
+        if (row.AttemptCount >= maxTotalAttempts)
         {
             return new ResumeProvisioningOperationResult(
                 ResumeProvisioningOperationOutcome.AttemptBudgetExhausted,
                 operationId,
-                existingTenantId,
-                existingNextStage,
-                attempts,
-                $"Attempt count ({attempts}) reached configured budget ({maxTotalAttempts}).");
+                row.TenantId,
+                row.NextStage,
+                row.AttemptCount,
+                $"Attempt count ({row.AttemptCount}) reached configured budget ({maxTotalAttempts}).");
         }
 
-        if (!isStageSupported(existingNextStage.Value))
+        if (row.NextStage is { } nextStage)
+        {
+            if (!string.Equals(row.LastErrorCode, "ADAPTER_NOT_CONFIGURED", StringComparison.Ordinal))
+            {
+                return new ResumeProvisioningOperationResult(
+                    ResumeProvisioningOperationOutcome.InvalidStatusOrReason,
+                    operationId,
+                    row.TenantId,
+                    nextStage,
+                    row.AttemptCount,
+                    $"Operation status '{row.Status}' and reason '{row.LastErrorCode ?? "NONE"}' are not eligible for controlled adapter resumption.");
+            }
+
+            if (!isStageSupported(nextStage))
+            {
+                return new ResumeProvisioningOperationResult(
+                    ResumeProvisioningOperationOutcome.NextStageAdapterNotConfigured,
+                    operationId,
+                    row.TenantId,
+                    nextStage,
+                    row.AttemptCount,
+                    $"Next pending stage '{nextStage.ToCode()}' is not enabled in current worker configuration.");
+            }
+
+            return null;
+        }
+
+        // Todas las etapas ya confirmadas: solo elegible si quedó estacionada por REAL_ACTIVATION_NOT_ENABLED.
+        if (!string.Equals(row.LastErrorCode, "REAL_ACTIVATION_NOT_ENABLED", StringComparison.Ordinal))
         {
             return new ResumeProvisioningOperationResult(
-                ResumeProvisioningOperationOutcome.NextStageAdapterNotConfigured,
+                ResumeProvisioningOperationOutcome.AlreadyResumedOrNoPendingStage,
                 operationId,
-                existingTenantId,
-                existingNextStage,
-                attempts,
-                $"Next pending stage '{existingNextStage.Value.ToCode()}' is not enabled in current worker configuration.");
+                row.TenantId,
+                null,
+                row.AttemptCount,
+                "All provisioning stages are already confirmed.");
         }
 
-        return new ResumeProvisioningOperationResult(
-            ResumeProvisioningOperationOutcome.InvalidStatusOrReason,
-            operationId,
-            existingTenantId,
-            existingNextStage,
-            attempts,
-            "Operation state changed concurrently during inspection.");
+        if (!realActivationEnabled)
+        {
+            return new ResumeProvisioningOperationResult(
+                ResumeProvisioningOperationOutcome.AlreadyResumedOrNoPendingStage,
+                operationId,
+                row.TenantId,
+                null,
+                row.AttemptCount,
+                "All provisioning stages are confirmed and real tenant activation is disabled in current worker configuration (ProvisioningWorker:RealActivationEnabled=false).");
+        }
+
+        var activationPrerequisites = new TenantActivationPrerequisites(
+            TenantDatabaseInstanceReady: true,
+            InfrastructureResourceRef: row.InfrastructureResourceRef,
+            ServiceDatabasesPrepared: true,
+            ClinicalPrepared: true,
+            ClinicalMigrationVersion: row.ClinicalMigrationVersion,
+            ClinicalEncryptionKeyVersion: row.ClinicalEncryptionKeyVersion,
+            ClinicalEncryptionKeyFingerprint: row.ClinicalEncryptionKeyFingerprint,
+            IdentityInitialAdminReady: true,
+            InitialAdminAccountId: row.InitialAdminAccountId,
+            RealProvisioningAdaptersUsed: true,
+            RealActivationEnabled: true);
+
+        if (!Tenant.ValidateActivationPrerequisites(
+                TenantOperationalStateExtensions.ParseCode(row.OperationalState),
+                row.MaxActiveAccounts,
+                activationPrerequisites,
+                out var unmetRequirements))
+        {
+            var firstError = unmetRequirements[0];
+            return new ResumeProvisioningOperationResult(
+                ResumeProvisioningOperationOutcome.ActivationPrerequisitesUnmet,
+                operationId,
+                row.TenantId,
+                null,
+                row.AttemptCount,
+                $"Operation cannot be resumed for activation: {firstError.Code} ({firstError.Message})");
+        }
+
+        return null;
     }
+
+    private sealed record LockedResumptionRow(
+        Guid TenantId,
+        string OperationalState,
+        int? MaxActiveAccounts,
+        string Status,
+        bool ManualInterventionRequired,
+        string? LastErrorCode,
+        string? LeaseOwner,
+        DateTimeOffset? LeaseUntilUtc,
+        int AttemptCount,
+        ProvisioningStage? NextStage,
+        DateTimeOffset? NextAttemptAtUtc,
+        string? InfrastructureResourceRef,
+        string? ClinicalMigrationVersion,
+        uint? ClinicalEncryptionKeyVersion,
+        byte[]? ClinicalEncryptionKeyFingerprint,
+        string? InitialAdminAccountId);
 
     private static ProvisioningStage? ResolveNextStageFromCodes(
         string infrastructureState,

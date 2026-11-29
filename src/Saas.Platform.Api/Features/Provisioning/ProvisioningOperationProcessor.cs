@@ -12,7 +12,9 @@ public enum ProvisioningCycleOutcome
     SimulatedRejected = 5,
     AdapterNotConfigured = 6,
     AwaitingRealActivation = 7,
-    InvalidEvidence = 8
+    InvalidEvidence = 8,
+    Completed = 9,
+    ActivationConflict = 10
 }
 
 public sealed record ProvisioningCycleResult(
@@ -281,33 +283,145 @@ public sealed class ProvisioningOperationProcessor(
             }
         }
 
-        // Barrera de seguridad PLAT-02C: la activación efectiva (COMPLETED + ACTIVA) no está habilitada
-        // mientras no existan adaptadores reales ratificados y flujo de activación autorizado.
-        var completionCheckUtc = timeProvider.GetUtcNow().ToUniversalTime();
-        var parked = await leaseStore.TryReleaseWithRecoverableFailureAsync(
-            current.Token,
-            markStageVerificationRequired: null,
-            errorCode: "REAL_ACTIVATION_NOT_ENABLED",
-            errorSummary: stageExecutor.SupportsRealProvisioning
-                ? "Effective tenant activation is deferred beyond PLAT-02C."
-                : "All stages evaluated without real external adapters; tenant remains PENDIENTE_ADMIN.",
-            utcNow: completionCheckUtc,
-            nextAttemptAtUtc: null,
-            manualInterventionRequired: true,
-            cancellationToken: cancellationToken);
+        return await FinalizeTenantActivationAsync(current, cancellationToken);
+    }
 
-        if (!parked)
+    private async Task<ProvisioningCycleResult> FinalizeTenantActivationAsync(
+        AcquiredProvisioningOperation current,
+        CancellationToken cancellationToken)
+    {
+        var completionCheckUtc = timeProvider.GetUtcNow().ToUniversalTime();
+
+        if (!options.RealActivationEnabled)
+        {
+            var parked = await leaseStore.TryReleaseWithRecoverableFailureAsync(
+                current.Token,
+                markStageVerificationRequired: null,
+                errorCode: "REAL_ACTIVATION_NOT_ENABLED",
+                errorSummary: stageExecutor.SupportsRealProvisioning
+                    ? "Effective tenant activation is disabled by ProvisioningWorker:RealActivationEnabled=false."
+                    : "All stages evaluated without real external adapters; tenant remains PENDIENTE_ADMIN.",
+                utcNow: completionCheckUtc,
+                nextAttemptAtUtc: null,
+                manualInterventionRequired: true,
+                cancellationToken: cancellationToken);
+
+            if (!parked)
+            {
+                return LogAndReturnLeaseLost(current, ProvisioningStage.IdentityPreparation);
+            }
+
+            logger.LogInformation(
+                "Provisioning operation {OperationId} parked safely at AwaitingRealActivation; tenant {TenantId} remains PENDIENTE_ADMIN.",
+                current.Token.OperationId,
+                current.TenantId);
+
+            return new ProvisioningCycleResult(
+                ProvisioningCycleOutcome.AwaitingRealActivation,
+                current.Token.OperationId,
+                current.Token.LeaseVersion,
+                current.AttemptCount,
+                ProvisioningStage.IdentityPreparation);
+        }
+
+        if (!stageExecutor.SupportsRealProvisioning)
+        {
+            return await ReleaseRetryableFailureAsync(
+                current,
+                markStageVerificationRequired: null,
+                errorCode: "SIMULATED_EVIDENCE_REJECTED",
+                errorSummary: "Simulated provisioning executor cannot perform effective tenant activation.",
+                utcNow: completionCheckUtc,
+                forceManualIntervention: true,
+                outcomeWhenReleased: ProvisioningCycleOutcome.SimulatedRejected,
+                lastStage: ProvisioningStage.IdentityPreparation,
+                cancellationToken: cancellationToken);
+        }
+
+        var activationResult = await leaseStore.TryCompleteAndActivateTenantAsync(
+            current.Token,
+            current.TenantId,
+            completionCheckUtc,
+            realProvisioningAdaptersUsed: true,
+            realActivationEnabled: true,
+            cancellationToken);
+
+        return activationResult.Status switch
+        {
+            TenantActivationStatus.Activated or TenantActivationStatus.AlreadyCompleted =>
+                LogAndReturnCompleted(current, activationResult),
+
+            TenantActivationStatus.LeaseLost =>
+                LogAndReturnLeaseLost(current, ProvisioningStage.IdentityPreparation),
+
+            TenantActivationStatus.TransientFailure or TenantActivationStatus.UncertainCommit =>
+                await ReleaseRetryableFailureAsync(
+                    current,
+                    markStageVerificationRequired: null,
+                    errorCode: activationResult.ErrorCode ?? "ACTIVATION_TRANSIENT_FAILURE",
+                    errorSummary: activationResult.ErrorSummary
+                        ?? "Transient error finalizing atomic tenant activation.",
+                    utcNow: completionCheckUtc,
+                    forceManualIntervention: false,
+                    outcomeWhenReleased: ProvisioningCycleOutcome.DeferredRetry,
+                    lastStage: ProvisioningStage.IdentityPreparation,
+                    cancellationToken: cancellationToken),
+
+            TenantActivationStatus.PrerequisiteUnmet or TenantActivationStatus.IncompatibleState =>
+                await ReleaseActivationConflictAsync(current, activationResult, completionCheckUtc, cancellationToken),
+
+            _ => throw new ArgumentOutOfRangeException(
+                nameof(activationResult),
+                activationResult.Status,
+                "Unsupported tenant activation status.")
+        };
+    }
+
+    private ProvisioningCycleResult LogAndReturnCompleted(
+        AcquiredProvisioningOperation current,
+        TenantActivationResult activationResult)
+    {
+        logger.LogInformation(
+            "Provisioning operation {OperationId} completed and tenant {TenantId} activated to ACTIVA at {CompletedAtUtc} (IdempotentReplay={IdempotentReplay}).",
+            current.Token.OperationId,
+            current.TenantId,
+            activationResult.CompletedAtUtc,
+            activationResult.Status == TenantActivationStatus.AlreadyCompleted);
+
+        return new ProvisioningCycleResult(
+            ProvisioningCycleOutcome.Completed,
+            current.Token.OperationId,
+            current.Token.LeaseVersion,
+            current.AttemptCount,
+            ProvisioningStage.IdentityPreparation);
+    }
+
+    private async Task<ProvisioningCycleResult> ReleaseActivationConflictAsync(
+        AcquiredProvisioningOperation current,
+        TenantActivationResult activationResult,
+        DateTimeOffset utcNow,
+        CancellationToken cancellationToken)
+    {
+        var released = await leaseStore.TryReleaseWithTerminalFailureAsync(
+            current.Token,
+            activationResult.ErrorCode ?? "ACTIVATION_CONFLICT",
+            activationResult.ErrorSummary ?? "Tenant activation prerequisites or state invariants were not satisfied.",
+            utcNow,
+            cancellationToken);
+
+        if (!released)
         {
             return LogAndReturnLeaseLost(current, ProvisioningStage.IdentityPreparation);
         }
 
-        logger.LogInformation(
-            "Provisioning operation {OperationId} parked safely at AwaitingRealActivation; tenant {TenantId} remains PENDIENTE_ADMIN.",
+        logger.LogError(
+            "Provisioning operation {OperationId} failed activation validation for tenant {TenantId} with code {ErrorCode}.",
             current.Token.OperationId,
-            current.TenantId);
+            current.TenantId,
+            activationResult.ErrorCode);
 
         return new ProvisioningCycleResult(
-            ProvisioningCycleOutcome.AwaitingRealActivation,
+            ProvisioningCycleOutcome.ActivationConflict,
             current.Token.OperationId,
             current.Token.LeaseVersion,
             current.AttemptCount,

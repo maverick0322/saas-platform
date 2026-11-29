@@ -1,4 +1,5 @@
 using Saas.Platform.Api.Domain;
+using Saas.Platform.Api.Features.Provisioning;
 using Xunit;
 
 namespace Saas.Platform.Tests;
@@ -165,9 +166,14 @@ public sealed class TenantDomainValidationTests
         var eligible = tenant.CanActivate(
             new TenantActivationPrerequisites(
                 TenantDatabaseInstanceReady: false,
+                InfrastructureResourceRef: null,
                 ServiceDatabasesPrepared: false,
+                ClinicalPrepared: true,
+                ClinicalMigrationVersion: "20261128_InitialClinical",
+                ClinicalEncryptionKeyVersion: 1u,
+                ClinicalEncryptionKeyFingerprint: CreateSampleFingerprint(),
                 IdentityInitialAdminReady: true,
-                InitialAdminAccountId: "acct-synth-01"),
+                InitialAdminAccountId: "11111111-1111-4111-8111-111111111111"),
             out var unmet);
 
         Assert.False(eligible);
@@ -194,7 +200,12 @@ public sealed class TenantDomainValidationTests
         var eligible = tenant.CanActivate(
             new TenantActivationPrerequisites(
                 TenantDatabaseInstanceReady: true,
+                InfrastructureResourceRef: "saas-tenant-databases/pg-clinica@uid-02",
                 ServiceDatabasesPrepared: true,
+                ClinicalPrepared: true,
+                ClinicalMigrationVersion: "20261128_InitialClinical",
+                ClinicalEncryptionKeyVersion: 1u,
+                ClinicalEncryptionKeyFingerprint: CreateSampleFingerprint(),
                 IdentityInitialAdminReady: false,
                 InitialAdminAccountId: "  "),
             out var unmet);
@@ -206,7 +217,7 @@ public sealed class TenantDomainValidationTests
     }
 
     [Fact]
-    public void CanActivate_WhenAllPrerequisitesConfirmed_ReturnsTrueWithoutMutatingStateInPlat02A()
+    public void CanActivate_WhenAllPrerequisitesConfirmed_ReturnsTrueWithoutMutatingState()
     {
         Tenant.TryRegister(
             "clinica-prereq-03",
@@ -220,11 +231,7 @@ public sealed class TenantDomainValidationTests
         Assert.NotNull(tenant);
 
         var eligible = tenant.CanActivate(
-            new TenantActivationPrerequisites(
-                TenantDatabaseInstanceReady: true,
-                ServiceDatabasesPrepared: true,
-                IdentityInitialAdminReady: true,
-                InitialAdminAccountId: "acct-synth-03"),
+            CreateValidPrerequisites(),
             out var unmet);
 
         Assert.True(eligible);
@@ -232,6 +239,123 @@ public sealed class TenantDomainValidationTests
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
         Assert.False(tenant.MayAuthenticate);
     }
+
+    [Theory]
+    [InlineData("missing_infra", nameof(TenantActivationPrerequisites.TenantDatabaseInstanceReady), "INFRASTRUCTURE_STAGE_NOT_CONFIRMED")]
+    [InlineData("bad_infra_ref", nameof(TenantActivationPrerequisites.InfrastructureResourceRef), "INVALID_INFRASTRUCTURE_REF")]
+    [InlineData("missing_dbs", nameof(TenantActivationPrerequisites.ServiceDatabasesPrepared), "SERVICE_DATABASES_STAGE_NOT_CONFIRMED")]
+    [InlineData("missing_clinical", nameof(TenantActivationPrerequisites.ClinicalPrepared), "CLINICAL_STAGE_NOT_CONFIRMED")]
+    [InlineData("missing_clinical_ver", nameof(TenantActivationPrerequisites.ClinicalMigrationVersion), "INVALID_CLINICAL_MIGRATION_VERSION")]
+    [InlineData("zero_key_version", nameof(TenantActivationPrerequisites.ClinicalEncryptionKeyFingerprint), "MISSING_CLINICAL_KEY_EVIDENCE")]
+    [InlineData("short_key_fp", nameof(TenantActivationPrerequisites.ClinicalEncryptionKeyFingerprint), "MISSING_CLINICAL_KEY_EVIDENCE")]
+    [InlineData("missing_identity", nameof(TenantActivationPrerequisites.IdentityInitialAdminReady), "IDENTITY_STAGE_NOT_CONFIRMED")]
+    [InlineData("non_uuid_admin", nameof(TenantActivationPrerequisites.InitialAdminAccountId), "INVALID_INITIAL_ADMIN_ACCOUNT_ID")]
+    [InlineData("empty_uuid_admin", nameof(TenantActivationPrerequisites.InitialAdminAccountId), "INVALID_INITIAL_ADMIN_ACCOUNT_ID")]
+    [InlineData("simulated_only", nameof(TenantActivationPrerequisites.RealProvisioningAdaptersUsed), "SIMULATED_EVIDENCE_REJECTED")]
+    [InlineData("activation_disabled", nameof(TenantActivationPrerequisites.RealActivationEnabled), "REAL_ACTIVATION_NOT_ENABLED")]
+    public void CanActivate_WhenAnyPlat05dPrerequisiteFails_RejectsWithSpecificCode(
+        string scenario,
+        string expectedField,
+        string expectedCode)
+    {
+        Tenant.TryRegister(
+            "clinica-prereq-04",
+            "Clínica Validación Estricta",
+            "contacto@clinica-prereq-04.test",
+            10,
+            FixedUtcNow,
+            out var tenant,
+            out _);
+
+        Assert.NotNull(tenant);
+
+        var basePrereq = CreateValidPrerequisites();
+        var testedPrereq = scenario switch
+        {
+            "missing_infra" => basePrereq with { TenantDatabaseInstanceReady = false },
+            "bad_infra_ref" => basePrereq with { InfrastructureResourceRef = "invalid-ref-no-cluster" },
+            "missing_dbs" => basePrereq with { ServiceDatabasesPrepared = false },
+            "missing_clinical" => basePrereq with { ClinicalPrepared = false },
+            "missing_clinical_ver" => basePrereq with { ClinicalMigrationVersion = "  " },
+            "zero_key_version" => basePrereq with { ClinicalEncryptionKeyVersion = 0u },
+            "short_key_fp" => basePrereq with { ClinicalEncryptionKeyFingerprint = [0x01, 0x02] },
+            "missing_identity" => basePrereq with { IdentityInitialAdminReady = false },
+            "non_uuid_admin" => basePrereq with { InitialAdminAccountId = "acct-not-a-uuid" },
+            "empty_uuid_admin" => basePrereq with { InitialAdminAccountId = Guid.Empty.ToString("D") },
+            "simulated_only" => basePrereq with { RealProvisioningAdaptersUsed = false },
+            "activation_disabled" => basePrereq with { RealActivationEnabled = false },
+            _ => throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null)
+        };
+
+        var eligible = tenant.CanActivate(testedPrereq, out var unmet);
+
+        Assert.False(eligible);
+        Assert.Contains(unmet, error => error.Field == expectedField && error.Code == expectedCode);
+    }
+
+    [Theory]
+    [InlineData(TenantOperationalState.Activa, 10, nameof(Tenant.OperationalState), "TENANT_NOT_PENDING_ADMIN")]
+    [InlineData(TenantOperationalState.Suspendida, 10, nameof(Tenant.OperationalState), "TENANT_NOT_PENDING_ADMIN")]
+    [InlineData(TenantOperationalState.PendienteAdmin, 0, nameof(Tenant.MaxActiveAccounts), "INVALID_TENANT_QUOTA")]
+    [InlineData(TenantOperationalState.PendienteAdmin, null, nameof(Tenant.MaxActiveAccounts), "INVALID_TENANT_QUOTA")]
+    public void ValidateActivationPrerequisites_RejectsNonPendingStateOrNonPositiveQuota(
+        TenantOperationalState state,
+        int? maxActiveAccounts,
+        string expectedField,
+        string expectedCode)
+    {
+        var eligible = Tenant.ValidateActivationPrerequisites(
+            state,
+            maxActiveAccounts,
+            CreateValidPrerequisites(),
+            out var unmet);
+
+        Assert.False(eligible);
+        Assert.Contains(unmet, error => error.Field == expectedField && error.Code == expectedCode);
+    }
+
+    [Fact]
+    public void ProvisioningWorkerOptions_DefaultsDisableRealActivationAndRejectUnconfiguredActivation()
+    {
+        var defaults = new ProvisioningWorkerOptions();
+        Assert.False(defaults.Enabled);
+        Assert.Equal(ProvisioningExecutionMode.Unconfigured, defaults.Mode);
+        Assert.False(defaults.RealActivationEnabled);
+        Assert.Equal(3, defaults.MaxAutomaticRetries);
+        Assert.Equal(4, defaults.MaxTotalAttempts);
+        defaults.Validate();
+
+        var invalid = new ProvisioningWorkerOptions
+        {
+            Mode = ProvisioningExecutionMode.Unconfigured,
+            RealActivationEnabled = true
+        };
+        Assert.Throws<InvalidOperationException>(() => invalid.Validate());
+
+        var valid = new ProvisioningWorkerOptions
+        {
+            Mode = ProvisioningExecutionMode.CloudNativePg,
+            RealActivationEnabled = true
+        };
+        valid.Validate();
+    }
+
+    private static byte[] CreateSampleFingerprint() =>
+        Enumerable.Range(0, TenantProvisioningOperation.ClinicalEncryptionKeyFingerprintLength)
+            .Select(i => unchecked((byte)i))
+            .ToArray();
+
+    private static TenantActivationPrerequisites CreateValidPrerequisites() =>
+        new(
+            TenantDatabaseInstanceReady: true,
+            InfrastructureResourceRef: "saas-tenant-databases/pg-clinica@uid-1234",
+            ServiceDatabasesPrepared: true,
+            ClinicalPrepared: true,
+            ClinicalMigrationVersion: "20261128_InitialClinical",
+            ClinicalEncryptionKeyVersion: 1u,
+            ClinicalEncryptionKeyFingerprint: CreateSampleFingerprint(),
+            IdentityInitialAdminReady: true,
+            InitialAdminAccountId: "22222222-2222-4222-8222-222222222222");
 
     [Fact]
     public void TryCreateInitial_WithValidInitialAdmin_CreatesPendingOperationWithUuidRequestId()

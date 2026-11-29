@@ -30,7 +30,8 @@ public sealed class ResumeProvisioningOperationHandler(
             timeProvider.GetUtcNow(),
             options.MaxTotalAttempts,
             stageExecutor.SupportsStage,
-            cancellationToken);
+            cancellationToken,
+            options.RealActivationEnabled);
 
         if (result.Resumed)
         {
