@@ -20,6 +20,8 @@ public sealed partial class TenantProvisioningOperation
     public const int LeaseOwnerMaxLength = 128;
     public const int StageStateMaxLength = 32;
     public const int TechnicalReferenceMaxLength = 128;
+    public const int ClinicalEncryptionKeyFingerprintLength = 32;
+    public const uint InitialClinicalEncryptionKeyVersion = 1u;
 
     private TenantProvisioningOperation()
     {
@@ -101,6 +103,10 @@ public sealed partial class TenantProvisioningOperation
     public string? InfrastructureResourceRef { get; private set; }
 
     public string? ClinicalMigrationVersion { get; private set; }
+
+    public uint? ClinicalEncryptionKeyVersion { get; private set; }
+
+    public byte[]? ClinicalEncryptionKeyFingerprint { get; private set; }
 
     public string? InitialAdminAccountId { get; private set; }
 
@@ -322,6 +328,24 @@ public sealed partial class TenantProvisioningOperation
         }
 
         return trimmed;
+    }
+
+    internal static void ValidateClinicalEncryptionKeyEvidence(uint version, ReadOnlySpan<byte> fingerprint)
+    {
+        if (version < InitialClinicalEncryptionKeyVersion)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(version),
+                version,
+                $"Clinical encryption key version must be at least {InitialClinicalEncryptionKeyVersion}.");
+        }
+
+        if (fingerprint.Length != ClinicalEncryptionKeyFingerprintLength)
+        {
+            throw new ArgumentException(
+                $"Clinical encryption key fingerprint must be exactly {ClinicalEncryptionKeyFingerprintLength} bytes.",
+                nameof(fingerprint));
+        }
     }
 
     [GeneratedRegex("^[A-Z0-9_-]{2,64}$", RegexOptions.CultureInvariant)]

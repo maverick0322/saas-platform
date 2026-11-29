@@ -230,12 +230,27 @@ public static class PlatformHostFactory
                 builder.Configuration.GetSection(CloudNativePgOptions.SectionName).Bind(cnpgOptions);
                 cnpgOptions.Validate();
 
+                var clinicalOptions = new ClinicalPreparationOptions();
+                builder.Configuration.GetSection(ClinicalPreparationOptions.SectionName).Bind(clinicalOptions);
+                clinicalOptions.Validate(cnpgOptions);
+
+                var identityOptions = new IdentityPreparationOptions();
+                builder.Configuration.GetSection(IdentityPreparationOptions.SectionName).Bind(identityOptions);
+                identityOptions.Validate();
+
                 builder.Services.AddSingleton(cnpgOptions);
+                builder.Services.AddSingleton(clinicalOptions);
+                builder.Services.AddSingleton(identityOptions);
                 builder.Services.AddSingleton<IKubernetesClientAccessor, KubernetesInClusterClientAccessor>();
                 builder.Services.AddSingleton<ICloudNativePgClusterClient, KubernetesCloudNativePgClusterClient>();
                 builder.Services.AddSingleton<ICloudNativePgServiceDatabaseResourcesClient, KubernetesCloudNativePgServiceDatabaseResourcesClient>();
                 builder.Services.AddSingleton<IServiceDatabaseSqlVerifier, NpgsqlServiceDatabaseSqlVerifier>();
                 builder.Services.AddSingleton<CloudNativePgServiceDatabasesStageHandler>();
+                builder.Services.AddSingleton<ClinicalEncryptionKeyProvisioner>();
+                builder.Services.AddSingleton<IClinicalProvisioningGrpcClient, GrpcClinicalProvisioningClient>();
+                builder.Services.AddSingleton<ClinicalPreparationStageHandler>();
+                builder.Services.AddSingleton<IIdentityProvisioningGrpcClient, GrpcIdentityProvisioningClient>();
+                builder.Services.AddSingleton<IdentityPreparationStageHandler>();
                 builder.Services.AddSingleton<IProvisioningStageExecutor, CloudNativePgProvisioningStageExecutor>();
                 break;
             }

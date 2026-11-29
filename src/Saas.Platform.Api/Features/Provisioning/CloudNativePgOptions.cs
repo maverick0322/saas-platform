@@ -10,6 +10,7 @@ namespace Saas.Platform.Api.Features.Provisioning;
 public sealed class CloudNativePgOptions
 {
     public const string SectionName = "CloudNativePg";
+    public const string DefaultServerCaSecretName = "vital-postgres-server-ca";
 
     // {namespace}(<=54) + "/" (1) + "pg-" (3) + uuidN(32) + "@" (1) + uid(36) = 127 <= 128
     public const int MaxNamespaceLength = 54;
@@ -47,6 +48,8 @@ public sealed class CloudNativePgOptions
     public int ReadinessTimeoutSeconds { get; set; } = 180;
 
     public int ReadinessPollIntervalSeconds { get; set; } = 3;
+
+    public string ServerCaSecretName { get; set; } = DefaultServerCaSecretName;
 
     public CloudNativePgServiceDatabasesOptions ServiceDatabases { get; set; } = new();
 
@@ -156,6 +159,12 @@ public sealed class CloudNativePgOptions
                 "CloudNativePg:ReadinessPollIntervalSeconds must be between 1 and CloudNativePg:ReadinessTimeoutSeconds.");
         }
 
+        if (!IsValidDns1123Subdomain(ServerCaSecretName))
+        {
+            throw new InvalidOperationException(
+                "CloudNativePg:ServerCaSecretName must be a valid Kubernetes Secret name.");
+        }
+
         ServiceDatabases ??= new CloudNativePgServiceDatabasesOptions();
         ServiceDatabases.Validate(Namespace);
     }
@@ -185,6 +194,8 @@ public sealed class CloudNativePgServiceDatabasesOptions
     public ServiceDistributionSecretOptions IdentityDistributionSecret { get; set; } = new();
 
     public ServiceDistributionSecretOptions ClinicalDistributionSecret { get; set; } = new();
+
+    public PostgreSqlTlsTrustOptions TlsTrust { get; set; } = new();
 
     public TimeSpan SqlConnectTimeout => TimeSpan.FromSeconds(SqlConnectTimeoutSeconds);
 
@@ -221,6 +232,9 @@ public sealed class CloudNativePgServiceDatabasesOptions
             throw new InvalidOperationException(
                 "CloudNativePg:ServiceDatabases:SecretDistributionMaxConcurrencyRetries must be between 1 and 10.");
         }
+
+        TlsTrust ??= new PostgreSqlTlsTrustOptions();
+        TlsTrust.Validate();
 
         if (!Enabled)
         {

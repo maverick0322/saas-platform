@@ -2,6 +2,14 @@ using Saas.Platform.Api.Domain;
 
 namespace Saas.Platform.Api.Features.Provisioning;
 
+public interface IClinicalKeyEvidenceWriter
+{
+    Task<ClinicalKeyEvidencePersistStatus> TryPersistAsync(
+        uint keyVersion,
+        ReadOnlyMemory<byte> fingerprint,
+        CancellationToken cancellationToken);
+}
+
 public sealed record ProvisioningStageContext(
     Guid OperationId,
     Guid TenantId,
@@ -15,7 +23,10 @@ public sealed record ProvisioningStageContext(
     int AttemptCount,
     string? InfrastructureResourceRef,
     string? ClinicalMigrationVersion,
-    string? InitialAdminAccountId);
+    string? InitialAdminAccountId,
+    uint? ClinicalEncryptionKeyVersion = null,
+    byte[]? ClinicalEncryptionKeyFingerprint = null,
+    IClinicalKeyEvidenceWriter? KeyEvidenceWriter = null);
 
 public enum ProvisioningStageOutcomeKind
 {

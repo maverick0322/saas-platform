@@ -3,16 +3,20 @@ using Saas.Platform.Api.Domain;
 namespace Saas.Platform.Api.Features.Provisioning;
 
 /// <summary>
-/// Adaptador real de aprovisionamiento sobre CloudNativePG (PLAT-05A / PLAT-05B).
-/// Atiende <c>InfrastructureInstance</c> y, cuando está habilitado en configuración, <c>ServiceDatabases</c>;
-/// etapas posteriores (<c>ClinicalPreparation</c> e <c>IdentityPreparation</c>) devuelven <c>AdapterNotConfigured</c>.
+/// Adaptador real de aprovisionamiento sobre CloudNativePG, Clinical e Identity (PLAT-05A / PLAT-05B / PLAT-05C).
+/// Despacha las etapas habilitadas en configuración y devuelve <c>AdapterNotConfigured</c>
+/// para las etapas no habilitadas en el entorno.
 /// </summary>
 internal sealed class CloudNativePgProvisioningStageExecutor(
     ICloudNativePgClusterClient clusterClient,
     CloudNativePgOptions options,
     TimeProvider timeProvider,
     ILogger<CloudNativePgProvisioningStageExecutor> logger,
-    CloudNativePgServiceDatabasesStageHandler? serviceDatabasesHandler = null) : IProvisioningStageExecutor
+    CloudNativePgServiceDatabasesStageHandler? serviceDatabasesHandler = null,
+    ClinicalPreparationStageHandler? clinicalHandler = null,
+    IdentityPreparationStageHandler? identityHandler = null,
+    ClinicalPreparationOptions? clinicalOptions = null,
+    IdentityPreparationOptions? identityOptions = null) : IProvisioningStageExecutor
 {
     public bool SupportsRealProvisioning => true;
 
@@ -21,12 +25,16 @@ internal sealed class CloudNativePgProvisioningStageExecutor(
         {
             ProvisioningStage.InfrastructureInstance => true,
             ProvisioningStage.ServiceDatabases => options.ServiceDatabases.Enabled && serviceDatabasesHandler is not null,
+            ProvisioningStage.ClinicalPreparation => (clinicalOptions?.Enabled ?? false) && clinicalHandler is not null,
+            ProvisioningStage.IdentityPreparation => (identityOptions?.Enabled ?? false) && identityHandler is not null,
             _ => false
         };
 
     public void ValidateStartupConfiguration()
     {
         options.Validate();
+        clinicalOptions?.Validate(options);
+        identityOptions?.Validate();
         clusterClient.EnsureInitialized();
     }
 
@@ -37,19 +45,9 @@ internal sealed class CloudNativePgProvisioningStageExecutor(
         ArgumentNullException.ThrowIfNull(context);
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (context.Stage == ProvisioningStage.ServiceDatabases
-            && options.ServiceDatabases.Enabled
-            && serviceDatabasesHandler is not null)
-        {
-            return await serviceDatabasesHandler.ExecuteAsync(context, cancellationToken);
-        }
-
         if (context.Stage != ProvisioningStage.InfrastructureInstance)
         {
-            return new ProvisioningStageResult(
-                ProvisioningStageOutcomeKind.AdapterNotConfigured,
-                ErrorCode: "ADAPTER_NOT_CONFIGURED",
-                ErrorSummary: $"No external adapter configured for stage '{context.Stage.ToCode()}'.");
+            return await ExecuteNonClusterStageAsync(context, cancellationToken);
         }
 
         var clusterName = CloudNativePgClusterSpec.BuildClusterName(context.TenantId);
@@ -310,4 +308,35 @@ internal sealed class CloudNativePgProvisioningStageExecutor(
             ProvisioningStageOutcomeKind.TransientFailure,
             ErrorCode: "CNPG_WAIT",
             ErrorSummary: "CloudNativePG cluster is still reconciling and did not reach Ready state within the cycle wait window.");
+
+    private Task<ProvisioningStageResult> ExecuteNonClusterStageAsync(
+        ProvisioningStageContext context,
+        CancellationToken cancellationToken)
+    {
+        if (context.Stage == ProvisioningStage.ServiceDatabases
+            && options.ServiceDatabases.Enabled
+            && serviceDatabasesHandler is not null)
+        {
+            return serviceDatabasesHandler.ExecuteAsync(context, cancellationToken);
+        }
+
+        if (context.Stage == ProvisioningStage.ClinicalPreparation
+            && (clinicalOptions?.Enabled ?? false)
+            && clinicalHandler is not null)
+        {
+            return clinicalHandler.ExecuteAsync(context, cancellationToken);
+        }
+
+        if (context.Stage == ProvisioningStage.IdentityPreparation
+            && (identityOptions?.Enabled ?? false)
+            && identityHandler is not null)
+        {
+            return identityHandler.ExecuteAsync(context, cancellationToken);
+        }
+
+        return Task.FromResult(new ProvisioningStageResult(
+            ProvisioningStageOutcomeKind.AdapterNotConfigured,
+            ErrorCode: "ADAPTER_NOT_CONFIGURED",
+            ErrorSummary: $"No external adapter configured for stage '{context.Stage.ToCode()}'."));
+    }
 }

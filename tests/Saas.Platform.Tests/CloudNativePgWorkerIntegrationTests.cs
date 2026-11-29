@@ -479,7 +479,8 @@ public sealed class CloudNativePgWorkerIntegrationTests(PostgreSqlFixture fixtur
             phase,
             readyStatus,
             "ClusterIsReady",
-            1);
+            1,
+            ServerCaSecret: options.ServerCaSecretName);
     }
 
     private sealed class MutableTimeProvider(DateTimeOffset initialUtc) : TimeProvider

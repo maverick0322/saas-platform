@@ -81,6 +81,21 @@ public sealed class ProvisioningOperationProcessor(
                 continue;
             }
 
+            var leaseLostFlag = 0;
+            var lastKnownLeaseUntilTicks = current.LeaseUntilUtc.UtcTicks;
+
+            using var stageCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var renewalStopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+            var keyEvidenceWriter = new LeaseFencedKeyEvidenceWriter(
+                leaseStore,
+                current.Token,
+                timeProvider,
+                stageCts,
+                () => Volatile.Read(ref leaseLostFlag) == 1,
+                () => Volatile.Write(ref leaseLostFlag, 1),
+                (keyVersion, fingerprint) => current = current.WithClinicalEncryptionKeyEvidence(keyVersion, fingerprint));
+
             var context = new ProvisioningStageContext(
                 OperationId: current.Token.OperationId,
                 TenantId: current.TenantId,
@@ -94,13 +109,10 @@ public sealed class ProvisioningOperationProcessor(
                 AttemptCount: current.AttemptCount,
                 InfrastructureResourceRef: current.InfrastructureResourceRef,
                 ClinicalMigrationVersion: current.ClinicalMigrationVersion,
-                InitialAdminAccountId: current.InitialAdminAccountId);
-
-            using var stageCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            using var renewalStopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-
-            var leaseLostFlag = 0;
-            var lastKnownLeaseUntilTicks = current.LeaseUntilUtc.UtcTicks;
+                InitialAdminAccountId: current.InitialAdminAccountId,
+                ClinicalEncryptionKeyVersion: current.ClinicalEncryptionKeyVersion,
+                ClinicalEncryptionKeyFingerprint: current.ClinicalEncryptionKeyFingerprint,
+                KeyEvidenceWriter: keyEvidenceWriter);
 
             var renewalTask = RunLeaseRenewalLoopAsync(
                 current.Token,
@@ -149,34 +161,19 @@ public sealed class ProvisioningOperationProcessor(
             {
                 case ProvisioningStageOutcomeKind.StageVerified:
                 {
-                    if (stageExecutor.SupportsRealProvisioning && stage == ProvisioningStage.InfrastructureInstance)
+                    if (stageExecutor.SupportsRealProvisioning
+                        && !HasValidRealTechnicalReference(stage, stageResult.TechnicalReference))
                     {
-                        var isValidReference = false;
-                        try
-                        {
-                            var sanitizedReference = TenantProvisioningOperation.SanitizeTechnicalReference(
-                                stageResult.TechnicalReference);
-                            isValidReference = !string.IsNullOrWhiteSpace(sanitizedReference)
-                                && string.Equals(sanitizedReference, stageResult.TechnicalReference, StringComparison.Ordinal);
-                        }
-                        catch (ArgumentException)
-                        {
-                            isValidReference = false;
-                        }
-
-                        if (!isValidReference)
-                        {
-                            return await ReleaseRetryableFailureAsync(
-                                current,
-                                markStageVerificationRequired: stage,
-                                errorCode: "INVALID_TECHNICAL_REFERENCE",
-                                errorSummary: $"Confirmed stage '{stage.ToCode()}' did not provide a valid technical reference.",
-                                utcNow: afterStageUtc,
-                                forceManualIntervention: true,
-                                outcomeWhenReleased: ProvisioningCycleOutcome.InvalidEvidence,
-                                lastStage: stage,
-                                cancellationToken: cancellationToken);
-                        }
+                        return await ReleaseRetryableFailureAsync(
+                            current,
+                            markStageVerificationRequired: stage,
+                            errorCode: "INVALID_TECHNICAL_REFERENCE",
+                            errorSummary: $"Confirmed stage '{stage.ToCode()}' did not provide a valid technical reference.",
+                            utcNow: afterStageUtc,
+                            forceManualIntervention: true,
+                            outcomeWhenReleased: ProvisioningCycleOutcome.InvalidEvidence,
+                            lastStage: stage,
+                            cancellationToken: cancellationToken);
                     }
 
                     var recorded = await leaseStore.TryRecordStageConfirmedAsync(
@@ -439,6 +436,71 @@ public sealed class ProvisioningOperationProcessor(
                     return;
                 }
             }
+        }
+    }
+
+    private static bool HasValidRealTechnicalReference(ProvisioningStage stage, string? technicalReference)
+    {
+        if (stage == ProvisioningStage.ServiceDatabases)
+        {
+            return true;
+        }
+
+        try
+        {
+            var sanitized = TenantProvisioningOperation.SanitizeTechnicalReference(technicalReference);
+            if (string.IsNullOrWhiteSpace(sanitized)
+                || !string.Equals(sanitized, technicalReference, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            return stage != ProvisioningStage.IdentityPreparation
+                || (Guid.TryParse(sanitized, out var adminId) && adminId != Guid.Empty);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private sealed class LeaseFencedKeyEvidenceWriter(
+        ProvisioningLeaseStore leaseStore,
+        ProvisioningLeaseToken token,
+        TimeProvider timeProvider,
+        CancellationTokenSource stageCts,
+        Func<bool> isLeaseLost,
+        Action markLeaseLost,
+        Action<uint, byte[]> onPersisted) : IClinicalKeyEvidenceWriter
+    {
+        public async Task<ClinicalKeyEvidencePersistStatus> TryPersistAsync(
+            uint keyVersion,
+            ReadOnlyMemory<byte> fingerprint,
+            CancellationToken cancellationToken)
+        {
+            if (isLeaseLost())
+            {
+                return ClinicalKeyEvidencePersistStatus.LeaseLost;
+            }
+
+            var status = await leaseStore.TryPersistClinicalEncryptionKeyEvidenceAsync(
+                token,
+                keyVersion,
+                fingerprint,
+                timeProvider.GetUtcNow(),
+                cancellationToken);
+
+            if (status == ClinicalKeyEvidencePersistStatus.Persisted)
+            {
+                onPersisted(keyVersion, fingerprint.ToArray());
+            }
+            else if (status == ClinicalKeyEvidencePersistStatus.LeaseLost)
+            {
+                markLeaseLost();
+                await stageCts.CancelAsync();
+            }
+
+            return status;
         }
     }
 }

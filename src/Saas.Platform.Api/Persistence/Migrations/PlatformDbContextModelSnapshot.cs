@@ -103,6 +103,14 @@ namespace Saas.Platform.Api.Persistence.Migrations
                         .HasDefaultValue(0)
                         .HasColumnName("attempt_count");
 
+                    b.Property<byte[]>("ClinicalEncryptionKeyFingerprint")
+                        .HasColumnType("bytea")
+                        .HasColumnName("clinical_encryption_key_fingerprint");
+
+                    b.Property<long?>("ClinicalEncryptionKeyVersion")
+                        .HasColumnType("bigint")
+                        .HasColumnName("clinical_encryption_key_version");
+
                     b.Property<string>("ClinicalMigrationVersion")
                         .HasMaxLength(128)
                         .HasColumnType("character varying(128)")
@@ -256,6 +264,8 @@ namespace Saas.Platform.Api.Persistence.Migrations
                             t.HasCheckConstraint("ck_tenant_provisioning_operations_attempt_count_non_negative", "attempt_count >= 0");
 
                             t.HasCheckConstraint("ck_tenant_provisioning_operations_attempt_timestamp_consistency", "(attempt_count = 0 AND last_attempt_at_utc IS NULL) OR (attempt_count > 0 AND last_attempt_at_utc IS NOT NULL)");
+
+                            t.HasCheckConstraint("ck_tenant_provisioning_operations_clinical_key_evidence", "(clinical_encryption_key_version IS NULL AND clinical_encryption_key_fingerprint IS NULL) OR (clinical_encryption_key_version IS NOT NULL AND clinical_encryption_key_version >= 1 AND clinical_encryption_key_version <= 4294967295 AND clinical_encryption_key_fingerprint IS NOT NULL AND octet_length(clinical_encryption_key_fingerprint) = 32)");
 
                             t.HasCheckConstraint("ck_tenant_provisioning_operations_clinical_stage_state", "clinical_stage_state IN ('PENDING', 'VERIFICATION_REQUIRED', 'CONFIRMED')");
 

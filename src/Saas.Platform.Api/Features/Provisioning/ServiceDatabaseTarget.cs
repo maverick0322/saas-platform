@@ -182,8 +182,14 @@ internal sealed record ServiceDatabaseTarget(
         string writeHost,
         int port,
         ServiceDatabaseTarget target,
-        string password)
+        string password,
+        string rootCertificatePath)
     {
+        if (string.IsNullOrWhiteSpace(rootCertificatePath))
+        {
+            throw new ArgumentException("RootCertificate path is required for VerifyFull connection strings.", nameof(rootCertificatePath));
+        }
+
         var builder = new NpgsqlConnectionStringBuilder
         {
             Host = writeHost,
@@ -191,7 +197,8 @@ internal sealed record ServiceDatabaseTarget(
             Database = target.DatabaseName,
             Username = target.RoleName,
             Password = password,
-            SslMode = SslMode.Require
+            SslMode = SslMode.VerifyFull,
+            RootCertificate = rootCertificatePath.Trim()
         };
 
         return builder.ConnectionString;
@@ -214,7 +221,42 @@ internal sealed record ServiceDatabaseTarget(
                 && string.Equals(existing.Database, expected.Database, StringComparison.Ordinal)
                 && string.Equals(existing.Username, expected.Username, StringComparison.Ordinal)
                 && string.Equals(existing.Password, expected.Password, StringComparison.Ordinal)
-                && existing.SslMode == expected.SslMode;
+                && existing.SslMode == expected.SslMode
+                && string.Equals(existing.RootCertificate, expected.RootCertificate, StringComparison.Ordinal);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
+
+    public static bool CanUpgradeDistributedConnectionFromRequireToVerifyFull(
+        string? existingRaw,
+        string expectedVerifyFullRaw)
+    {
+        if (string.IsNullOrWhiteSpace(existingRaw))
+        {
+            return false;
+        }
+
+        try
+        {
+            var existing = new NpgsqlConnectionStringBuilder(existingRaw.Trim());
+            var expected = new NpgsqlConnectionStringBuilder(expectedVerifyFullRaw);
+
+            return existing.SslMode == SslMode.Require
+                && string.IsNullOrWhiteSpace(existing.RootCertificate)
+                && expected.SslMode == SslMode.VerifyFull
+                && !string.IsNullOrWhiteSpace(expected.RootCertificate)
+                && string.Equals(existing.Host, expected.Host, StringComparison.OrdinalIgnoreCase)
+                && existing.Port == expected.Port
+                && string.Equals(existing.Database, expected.Database, StringComparison.Ordinal)
+                && string.Equals(existing.Username, expected.Username, StringComparison.Ordinal)
+                && string.Equals(existing.Password, expected.Password, StringComparison.Ordinal);
         }
         catch (ArgumentException)
         {

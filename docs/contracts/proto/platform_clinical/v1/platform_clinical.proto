@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+package vital.platform_clinical.v1;
+
+option csharp_namespace =
+    "Saas.Contracts.PlatformClinical.V1";
+
+service ClinicalProvisioningService {
+  rpc EnsureClinicalTenantReady (
+    EnsureClinicalTenantReadyRequest
+  ) returns (
+    EnsureClinicalTenantReadyResponse
+  );
+}
+
+enum ClinicalProvisioningStatus {
+  CLINICAL_PROVISIONING_STATUS_UNSPECIFIED = 0;
+  CLINICAL_PROVISIONING_STATUS_READY = 1;
+}
+
+message EnsureClinicalTenantReadyRequest {
+  string tenant_id = 1;
+  string operation_id = 2;
+  string provisioning_request_id = 3;
+  string infrastructure_resource_ref = 4;
+  uint32 encryption_key_version = 5;
+  bytes encryption_key_fingerprint = 6;
+}
+
+message EnsureClinicalTenantReadyResponse {
+  string tenant_id = 1;
+  string operation_id = 2;
+  string provisioning_request_id = 3;
+  string infrastructure_resource_ref = 4;
+  ClinicalProvisioningStatus status = 5;
+  string migration_version = 6;
+  uint32 encryption_key_version = 7;
+  bytes encryption_key_fingerprint = 8;
+}
