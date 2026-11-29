@@ -170,14 +170,15 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
         Assert.NotNull(acquired);
         await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, acquired.Token, clock.GetUtcNow(), "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", ct);
 
+        clock.Advance(TimeSpan.FromSeconds(10));
         var result = await leaseStore.TryCompleteAndActivateTenantAsync(
             acquired.Token,
             tenantId,
-            clock.GetUtcNow().AddSeconds(10),
+            clock,
             realProvisioningAdaptersUsed: true,
             realActivationEnabled: true,
             ct,
-            beforeCommitHook: _ => throw new InvalidOperationException("Simulated crash right before SQL commit."));
+            beforeCommitHook: _ => throw new IOException("Simulated pre-commit transport drop."));
 
         Assert.Equal(TenantActivationStatus.TransientFailure, result.Status);
 
@@ -191,6 +192,94 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
             .HandleAsync(GetTenantAccessStateQuery.ByTenantId(tenantId), ct);
         Assert.NotNull(access.Tenant);
         Assert.False(access.Tenant.MayAuthenticate);
+    }
+
+    [Fact]
+    public async Task AtomicActivation_WhenUnexpectedProgrammingExceptionOccursBeforeCommit_RollsBackAndPropagates()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dbConnectionString = await CreateMigratedDbAsync("unexpected_ex", ct);
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 11, 29, 10, 40, 0, TimeSpan.Zero));
+        var (tenantId, opId) = await RegisterTenantAsync(dbConnectionString, "clinica-unexp", clock, ct);
+
+        await using var db = fixture.CreateDbContext(dbConnectionString);
+        var leaseStore = new ProvisioningLeaseStore(db);
+
+        var acquired = await leaseStore.TryAcquireNextAsync("worker-unexp", clock.GetUtcNow(), TimeSpan.FromMinutes(2), 4, ct);
+        Assert.NotNull(acquired);
+        await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, acquired.Token, clock.GetUtcNow(), "12121212-aaaa-4aaa-8aaa-121212121212", ct);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            leaseStore.TryCompleteAndActivateTenantAsync(
+                acquired.Token,
+                tenantId,
+                clock,
+                realProvisioningAdaptersUsed: true,
+                realActivationEnabled: true,
+                ct,
+                beforeCommitHook: _ => throw new InvalidOperationException("Simulated unexpected bug before commit.")));
+
+        var state = await ReadStateSnapshotAsync(dbConnectionString, tenantId, opId, ct);
+        Assert.Equal(TenantOperationalStateExtensions.PendienteAdminCode, state.OperationalState);
+        Assert.Equal(ProvisioningOperationStatusExtensions.InProgressCode, state.OperationStatus);
+        Assert.Null(state.CompletedAtUtc);
+        Assert.Equal("worker-unexp", state.LeaseOwner);
+    }
+
+    [Fact]
+    public async Task AtomicActivation_WhenLeaseExpiresWhileWaitingOnRowLock_RejectsActivationAndPreservesBothEntities()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dbConnectionString = await CreateMigratedDbAsync("lock_expire", ct);
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 11, 29, 10, 50, 0, TimeSpan.Zero));
+        var (tenantId, opId) = await RegisterTenantAsync(dbConnectionString, "clinica-lock-wait", clock, ct);
+
+        await using var db = fixture.CreateDbContext(dbConnectionString);
+        var leaseStore = new ProvisioningLeaseStore(db);
+
+        var acquired = await leaseStore.TryAcquireNextAsync("worker-lock-wait", clock.GetUtcNow(), TimeSpan.FromSeconds(60), 4, ct);
+        Assert.NotNull(acquired);
+        await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, acquired.Token, clock.GetUtcNow(), "13131313-bbbb-4bbb-8bbb-131313131313", ct);
+
+        // Segunda conexión PostgreSQL real mantiene bloqueo exclusivo sobre la fila mientras avanza el tiempo del lease.
+        await using var holderConn = new NpgsqlConnection(dbConnectionString);
+        await holderConn.OpenAsync(ct);
+        await using var holderTx = await holderConn.BeginTransactionAsync(ct);
+        await using (var lockCmd = new NpgsqlCommand(
+            "SELECT id FROM platform.tenant_provisioning_operations WHERE id = @opId FOR UPDATE;",
+            holderConn,
+            holderTx))
+        {
+            lockCmd.Parameters.AddWithValue("opId", opId);
+            Assert.NotNull(await lockCmd.ExecuteScalarAsync(ct));
+        }
+
+        var activationTask = Task.Run(
+            () => leaseStore.TryCompleteAndActivateTenantAsync(
+                acquired.Token,
+                tenantId,
+                clock,
+                realProvisioningAdaptersUsed: true,
+                realActivationEnabled: true,
+                ct),
+            ct);
+
+        // Esperar brevemente a que TryCompleteAndActivateTenantAsync quede bloqueado esperando el lock en PostgreSQL.
+        await Task.Delay(250, ct);
+        Assert.False(activationTask.IsCompleted);
+
+        // El lease expira mientras esperaba el lock; luego la otra conexión libera el lock.
+        clock.Advance(TimeSpan.FromSeconds(75));
+        await holderTx.CommitAsync(ct);
+
+        var activationResult = await activationTask;
+        Assert.Equal(TenantActivationStatus.LeaseLost, activationResult.Status);
+
+        var state = await ReadStateSnapshotAsync(dbConnectionString, tenantId, opId, ct);
+        Assert.Equal(TenantOperationalStateExtensions.PendienteAdminCode, state.OperationalState);
+        Assert.Equal(ProvisioningOperationStatusExtensions.InProgressCode, state.OperationStatus);
+        Assert.Null(state.CompletedAtUtc);
+        Assert.Equal("worker-lock-wait", state.LeaseOwner);
     }
 
     [Fact]
@@ -215,7 +304,7 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
         var expiredAttempt = await storeA.TryCompleteAndActivateTenantAsync(
             leaseA.Token,
             tenantId,
-            clock.GetUtcNow(),
+            clock,
             realProvisioningAdaptersUsed: true,
             realActivationEnabled: true,
             ct);
@@ -229,7 +318,7 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
         var staleAttempt = await storeA.TryCompleteAndActivateTenantAsync(
             leaseA.Token,
             tenantId,
-            clock.GetUtcNow(),
+            clock,
             realProvisioningAdaptersUsed: true,
             realActivationEnabled: true,
             ct);
@@ -242,7 +331,7 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
         var validAttempt = await storeB.TryCompleteAndActivateTenantAsync(
             leaseB.Token,
             tenantId,
-            clock.GetUtcNow(),
+            clock,
             realProvisioningAdaptersUsed: true,
             realActivationEnabled: true,
             ct);
@@ -264,11 +353,12 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
         Assert.NotNull(acquired);
         await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, acquired.Token, clock.GetUtcNow(), "dddddddd-dddd-4ddd-8ddd-dddddddddddd", ct);
 
-        var firstActivatedAt = clock.GetUtcNow().AddSeconds(15);
+        clock.Advance(TimeSpan.FromSeconds(15));
+        var firstActivatedAt = clock.GetUtcNow();
         var first = await leaseStore.TryCompleteAndActivateTenantAsync(
             acquired.Token,
             tenantId,
-            firstActivatedAt,
+            clock,
             realProvisioningAdaptersUsed: true,
             realActivationEnabled: true,
             ct);
@@ -278,10 +368,11 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
         var stampsAfterFirst = await ReadConcurrencyStampsAsync(dbConnectionString, tenantId, opId, ct);
 
         // Reintento tardío sobre la pareja coherente COMPLETED + ACTIVA.
+        clock.Advance(TimeSpan.FromMinutes(10));
         var replay = await leaseStore.TryCompleteAndActivateTenantAsync(
             acquired.Token,
             tenantId,
-            firstActivatedAt.AddMinutes(10),
+            clock,
             realProvisioningAdaptersUsed: true,
             realActivationEnabled: true,
             ct);
@@ -293,26 +384,28 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
     }
 
     [Fact]
-    public async Task AtomicActivation_ReconcilesUncertainCommit_AcrossPersistedAndRolledBackOutcomes()
+    public async Task UncertainCommit_WhenCommitPersistedBeforeResponseLoss_ReturnsAlreadyCompletedPreservingCompletedAtUtc()
     {
         var ct = TestContext.Current.CancellationToken;
-        var dbConnectionString = await CreateMigratedDbAsync("uncertain", ct);
+        var dbConnectionString = await CreateMigratedDbAsync("uncertain_persisted", ct);
         var clock = new MutableTimeProvider(new DateTimeOffset(2026, 11, 29, 12, 0, 0, TimeSpan.Zero));
+        var (tenantId, opId) = await RegisterTenantAsync(dbConnectionString, "clinica-unc-persisted", clock, ct);
 
-        // Caso A: commit realmente persistió antes de perder respuesta de red -> AlreadyCompleted sin alterar completed_at_utc.
-        var (tenantA, opA) = await RegisterTenantAsync(dbConnectionString, "clinica-uncertain-a", clock, ct);
         await using var db = fixture.CreateDbContext(dbConnectionString);
         var leaseStore = new ProvisioningLeaseStore(db);
 
-        var leaseA = await leaseStore.TryAcquireNextAsync("worker-unc-a", clock.GetUtcNow(), TimeSpan.FromMinutes(2), 4, ct);
-        Assert.NotNull(leaseA);
-        await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, leaseA.Token, clock.GetUtcNow(), "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", ct);
+        var acquired = await leaseStore.TryAcquireNextAsync("worker-unc-persisted", clock.GetUtcNow(), TimeSpan.FromMinutes(2), 4, ct);
+        Assert.NotNull(acquired);
+        await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, acquired.Token, clock.GetUtcNow(), "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", ct);
 
-        var persistedAt = clock.GetUtcNow().AddSeconds(5);
-        var outcomeA = await leaseStore.TryCompleteAndActivateTenantAsync(
-            leaseA.Token,
-            tenantA,
-            persistedAt,
+        clock.Advance(TimeSpan.FromSeconds(5));
+        var persistedAt = clock.GetUtcNow();
+
+        // PostgreSQL real realiza COMMIT y luego se inyecta fallo de transporte simulando pérdida del ACK.
+        var outcome = await leaseStore.TryCompleteAndActivateTenantAsync(
+            acquired.Token,
+            tenantId,
+            clock,
             realProvisioningAdaptersUsed: true,
             realActivationEnabled: true,
             ct,
@@ -320,27 +413,39 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
             commitOverride: async (tx, token) =>
             {
                 await tx.CommitAsync(token);
-                throw new IOException("Simulated network drop reading commit ACK.");
+                throw new IOException("Injected network drop reading commit ACK.");
             });
 
-        Assert.Equal(TenantActivationStatus.AlreadyCompleted, outcomeA.Status);
-        Assert.Equal(persistedAt, outcomeA.CompletedAtUtc);
+        Assert.Equal(TenantActivationStatus.AlreadyCompleted, outcome.Status);
+        Assert.Equal(persistedAt, outcome.CompletedAtUtc);
 
-        var snapA = await ReadStateSnapshotAsync(dbConnectionString, tenantA, opA, ct);
-        Assert.Equal(TenantOperationalStateExtensions.ActivaCode, snapA.OperationalState);
-        Assert.Equal(ProvisioningOperationStatusExtensions.CompletedCode, snapA.OperationStatus);
-        Assert.Equal(persistedAt, snapA.CompletedAtUtc);
+        var snap = await ReadStateSnapshotAsync(dbConnectionString, tenantId, opId, ct);
+        Assert.Equal(TenantOperationalStateExtensions.ActivaCode, snap.OperationalState);
+        Assert.Equal(ProvisioningOperationStatusExtensions.CompletedCode, snap.OperationStatus);
+        Assert.Equal(persistedAt, snap.CompletedAtUtc);
+    }
 
-        // Caso B: commit abortado por TimeoutException -> TransientFailure y se completa sin re-ejecutar etapas confirmadas.
-        var (tenantB, opB) = await RegisterTenantAsync(dbConnectionString, "clinica-uncertain-b", clock, ct);
-        var leaseB = await leaseStore.TryAcquireNextAsync("worker-unc-b", clock.GetUtcNow(), TimeSpan.FromMinutes(2), 4, ct);
-        Assert.NotNull(leaseB);
-        await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, leaseB.Token, clock.GetUtcNow(), "ffffffff-ffff-4fff-8fff-ffffffffffff", ct);
+    [Fact]
+    public async Task UncertainCommit_WhenRollbackConfirmedOnFreshConnection_ReturnsTransientFailureAndCompletesWithoutRerunningStages()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dbConnectionString = await CreateMigratedDbAsync("uncertain_rollback", ct);
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 11, 29, 12, 15, 0, TimeSpan.Zero));
+        var (tenantId, opId) = await RegisterTenantAsync(dbConnectionString, "clinica-unc-rb", clock, ct);
 
-        var outcomeB = await leaseStore.TryCompleteAndActivateTenantAsync(
-            leaseB.Token,
-            tenantB,
-            clock.GetUtcNow().AddSeconds(10),
+        await using var db = fixture.CreateDbContext(dbConnectionString);
+        var leaseStore = new ProvisioningLeaseStore(db);
+
+        var acquired = await leaseStore.TryAcquireNextAsync("worker-unc-rb", clock.GetUtcNow(), TimeSpan.FromMinutes(2), 4, ct);
+        Assert.NotNull(acquired);
+        await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, acquired.Token, clock.GetUtcNow(), "ffffffff-ffff-4fff-8fff-ffffffffffff", ct);
+
+        clock.Advance(TimeSpan.FromSeconds(10));
+        // PostgreSQL real hace rollback seguido de TimeoutException inyectado en transporte.
+        var outcome = await leaseStore.TryCompleteAndActivateTenantAsync(
+            acquired.Token,
+            tenantId,
+            clock,
             realProvisioningAdaptersUsed: true,
             realActivationEnabled: true,
             ct,
@@ -348,33 +453,213 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
             commitOverride: async (tx, token) =>
             {
                 await tx.RollbackAsync(token);
-                throw new TimeoutException("Simulated timeout waiting on commit response.");
+                throw new TimeoutException("Injected timeout waiting on commit response.");
             });
 
-        Assert.Equal(TenantActivationStatus.TransientFailure, outcomeB.Status);
-        Assert.Equal("ACTIVATION_COMMIT_NOT_PERSISTED", outcomeB.ErrorCode);
+        Assert.Equal(TenantActivationStatus.TransientFailure, outcome.Status);
+        Assert.Equal("ACTIVATION_COMMIT_NOT_PERSISTED", outcome.ErrorCode);
 
-        // Reemplazamos el lease como FAILED_RETRYABLE manteniendo las 4 etapas CONFIRMED y verificamos que el Worker completa sin re-ejecutar etapas.
         Assert.True(await leaseStore.TryReleaseWithRecoverableFailureAsync(
-            leaseB.Token,
+            acquired.Token,
             markStageVerificationRequired: null,
-            errorCode: outcomeB.ErrorCode!,
-            errorSummary: outcomeB.ErrorSummary!,
-            utcNow: clock.GetUtcNow().AddSeconds(11),
-            nextAttemptAtUtc: clock.GetUtcNow().AddSeconds(20),
+            errorCode: outcome.ErrorCode!,
+            errorSummary: outcome.ErrorSummary!,
+            utcNow: clock.GetUtcNow().AddSeconds(1),
+            nextAttemptAtUtc: clock.GetUtcNow().AddSeconds(10),
             manualInterventionRequired: false,
             ct));
 
-        clock.Advance(TimeSpan.FromSeconds(25));
+        clock.Advance(TimeSpan.FromSeconds(15));
         var noOpExecutor = new AssertZeroStagesExecutor();
         var processor = CreateProcessor(leaseStore, noOpExecutor, clock, realActivationEnabled: true);
         var finalCycle = await processor.ProcessNextAsync("worker-unc-retry", ct);
 
         Assert.Equal(ProvisioningCycleOutcome.Completed, finalCycle.Outcome);
         Assert.Equal(0, noOpExecutor.InvocationCount);
-        var snapB = await ReadStateSnapshotAsync(dbConnectionString, tenantB, opB, ct);
-        Assert.Equal(TenantOperationalStateExtensions.ActivaCode, snapB.OperationalState);
-        Assert.Equal(ProvisioningOperationStatusExtensions.CompletedCode, snapB.OperationStatus);
+        var snap = await ReadStateSnapshotAsync(dbConnectionString, tenantId, opId, ct);
+        Assert.Equal(TenantOperationalStateExtensions.ActivaCode, snap.OperationalState);
+        Assert.Equal(ProvisioningOperationStatusExtensions.CompletedCode, snap.OperationStatus);
+    }
+
+    [Fact]
+    public async Task UncertainCommit_WhenOriginalTransactionStillHoldsLock_ReturnsUncertainCommitWithoutDeclaringRollback()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dbConnectionString = await CreateMigratedDbAsync("uncertain_inflight", ct);
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 11, 29, 12, 30, 0, TimeSpan.Zero));
+        var (tenantId, opId) = await RegisterTenantAsync(dbConnectionString, "clinica-unc-inflight", clock, ct);
+
+        await using var db = fixture.CreateDbContext(dbConnectionString);
+        var leaseStore = new ProvisioningLeaseStore(db);
+
+        var acquired = await leaseStore.TryAcquireNextAsync("worker-inflight", clock.GetUtcNow(), TimeSpan.FromMinutes(2), 4, ct);
+        Assert.NotNull(acquired);
+        await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, acquired.Token, clock.GetUtcNow(), "14141414-cccc-4ccc-8ccc-141414141414", ct);
+
+        // Transacción real en curso que ya actualizó tenant + operación y retiene el lock sin confirmar aún.
+        var committedAt = clock.GetUtcNow().AddSeconds(5);
+        await using var inFlightConn = new NpgsqlConnection(dbConnectionString);
+        await inFlightConn.OpenAsync(ct);
+        await using var inFlightTx = await inFlightConn.BeginTransactionAsync(ct);
+
+        await using (var updateCmd = new NpgsqlCommand(
+            """
+            UPDATE platform.tenants
+            SET operational_state = 'ACTIVA', updated_at_utc = @utcNow, concurrency_stamp = @stamp1
+            WHERE id = @tenantId;
+
+            UPDATE platform.tenant_provisioning_operations
+            SET status = 'COMPLETED',
+                completed_at_utc = @utcNow,
+                updated_at_utc = @utcNow,
+                lease_owner = NULL,
+                lease_until_utc = NULL,
+                next_attempt_at_utc = NULL,
+                manual_intervention_required = FALSE,
+                last_error_code = NULL,
+                last_error_summary = NULL,
+                concurrency_stamp = @stamp2
+            WHERE id = @opId;
+            """,
+            inFlightConn,
+            inFlightTx))
+        {
+            updateCmd.Parameters.AddWithValue("tenantId", tenantId);
+            updateCmd.Parameters.AddWithValue("opId", opId);
+            updateCmd.Parameters.AddWithValue("utcNow", committedAt);
+            updateCmd.Parameters.AddWithValue("stamp1", Guid.NewGuid());
+            updateCmd.Parameters.AddWithValue("stamp2", Guid.NewGuid());
+            Assert.Equal(2, await updateCmd.ExecuteNonQueryAsync(ct));
+        }
+
+        // Con lock_timeout acotado (150ms) mientras la transacción sigue viva: NO puede declarar rollback concluyente.
+        var whileInFlight = await leaseStore.InspectActivationOutcomeAfterUncertainCommitAsync(
+            opId,
+            tenantId,
+            TimeSpan.FromMilliseconds(150),
+            connectionStringOverride: null,
+            ct);
+
+        Assert.Equal(TenantActivationStatus.UncertainCommit, whileInFlight.Status);
+        Assert.NotEqual("ACTIVATION_COMMIT_NOT_PERSISTED", whileInFlight.ErrorCode);
+
+        // Una vez confirma la transacción original, la conciliación reconoce AlreadyCompleted sin mutar completed_at_utc.
+        await inFlightTx.CommitAsync(ct);
+
+        var afterCommit = await leaseStore.InspectActivationOutcomeAfterUncertainCommitAsync(
+            opId,
+            tenantId,
+            TimeSpan.FromMilliseconds(150),
+            connectionStringOverride: null,
+            ct);
+
+        Assert.Equal(TenantActivationStatus.AlreadyCompleted, afterCommit.Status);
+        Assert.Equal(committedAt, afterCommit.CompletedAtUtc);
+    }
+
+    [Fact]
+    public async Task UncertainCommit_WhenFreshReconciliationCannotConnect_ReturnsUncertainCommitAndPreservesConfirmedStages()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dbConnectionString = await CreateMigratedDbAsync("uncertain_unreach", ct);
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 11, 29, 12, 45, 0, TimeSpan.Zero));
+        var (tenantId, opId) = await RegisterTenantAsync(dbConnectionString, "clinica-unc-unreach", clock, ct);
+
+        await using var db = fixture.CreateDbContext(dbConnectionString);
+        var leaseStore = new ProvisioningLeaseStore(db);
+
+        var acquired = await leaseStore.TryAcquireNextAsync("worker-unc-unreach", clock.GetUtcNow(), TimeSpan.FromMinutes(2), 4, ct);
+        Assert.NotNull(acquired);
+        await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, acquired.Token, clock.GetUtcNow(), "15151515-dddd-4ddd-8ddd-151515151515", ct);
+
+        // Fallo de transporte en commit + fallo inyectado al abrir la conexión nueva de conciliación.
+        var brokenReconcileConn = "Host=127.0.0.1;Port=1;Database=unreachable;Username=u;Password=p;Timeout=1";
+        var outcome = await leaseStore.TryCompleteAndActivateTenantAsync(
+            acquired.Token,
+            tenantId,
+            clock,
+            realProvisioningAdaptersUsed: true,
+            realActivationEnabled: true,
+            ct,
+            beforeCommitHook: null,
+            commitOverride: async (tx, token) =>
+            {
+                await tx.RollbackAsync(token);
+                throw new IOException("Injected socket reset during commit.");
+            },
+            reconciliationConnectionStringOverride: brokenReconcileConn);
+
+        Assert.Equal(TenantActivationStatus.UncertainCommit, outcome.Status);
+        Assert.Equal("ACTIVATION_UNCERTAIN_COMMIT", outcome.ErrorCode);
+
+        // Al liberar con el resultado incierto, todas las etapas permanecen CONFIRMED y el reintento concluye sin duplicarlas.
+        Assert.True(await leaseStore.TryReleaseWithRecoverableFailureAsync(
+            acquired.Token,
+            markStageVerificationRequired: null,
+            errorCode: outcome.ErrorCode!,
+            errorSummary: outcome.ErrorSummary!,
+            utcNow: clock.GetUtcNow().AddSeconds(1),
+            nextAttemptAtUtc: clock.GetUtcNow().AddSeconds(10),
+            manualInterventionRequired: false,
+            ct));
+
+        var loadedOp = await db.TenantProvisioningOperations.AsNoTracking().SingleAsync(o => o.Id == opId, ct);
+        Assert.Equal(ProvisioningStageState.Confirmed, loadedOp.InfrastructureStageState);
+        Assert.Equal(ProvisioningStageState.Confirmed, loadedOp.ServiceDatabasesStageState);
+        Assert.Equal(ProvisioningStageState.Confirmed, loadedOp.ClinicalStageState);
+        Assert.Equal(ProvisioningStageState.Confirmed, loadedOp.IdentityStageState);
+
+        clock.Advance(TimeSpan.FromSeconds(15));
+        var noOpExecutor = new AssertZeroStagesExecutor();
+        var processor = CreateProcessor(leaseStore, noOpExecutor, clock, realActivationEnabled: true);
+        var recoveryCycle = await processor.ProcessNextAsync("worker-recover-unreach", ct);
+
+        Assert.Equal(ProvisioningCycleOutcome.Completed, recoveryCycle.Outcome);
+        Assert.Equal(0, noOpExecutor.InvocationCount);
+    }
+
+    [Fact]
+    public async Task UncertainCommit_WhenCancelledDuringCommit_ReconcilesPersistedCommitWithoutAssumingRollback()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dbConnectionString = await CreateMigratedDbAsync("uncertain_cancel", ct);
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 11, 29, 12, 55, 0, TimeSpan.Zero));
+        var (tenantId, opId) = await RegisterTenantAsync(dbConnectionString, "clinica-unc-cancel", clock, ct);
+
+        await using var db = fixture.CreateDbContext(dbConnectionString);
+        var leaseStore = new ProvisioningLeaseStore(db);
+
+        var acquired = await leaseStore.TryAcquireNextAsync("worker-unc-cancel", clock.GetUtcNow(), TimeSpan.FromMinutes(2), 4, ct);
+        Assert.NotNull(acquired);
+        await ConfirmAllStagesAndCryptoEvidenceAsync(leaseStore, acquired.Token, clock.GetUtcNow(), "16161616-eeee-4eee-8eee-161616161616", ct);
+
+        using var commitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        var persistedAt = clock.GetUtcNow();
+
+        // PostgreSQL confirma la transacción antes de observar cancelación durante la fase de CommitAsync.
+        var outcome = await leaseStore.TryCompleteAndActivateTenantAsync(
+            acquired.Token,
+            tenantId,
+            clock,
+            realProvisioningAdaptersUsed: true,
+            realActivationEnabled: true,
+            commitCts.Token,
+            beforeCommitHook: null,
+            commitOverride: async (tx, token) =>
+            {
+                await tx.CommitAsync(CancellationToken.None);
+                await commitCts.CancelAsync();
+                token.ThrowIfCancellationRequested();
+            });
+
+        Assert.Equal(TenantActivationStatus.AlreadyCompleted, outcome.Status);
+        Assert.Equal(persistedAt, outcome.CompletedAtUtc);
+
+        var snap = await ReadStateSnapshotAsync(dbConnectionString, tenantId, opId, ct);
+        Assert.Equal(TenantOperationalStateExtensions.ActivaCode, snap.OperationalState);
+        Assert.Equal(ProvisioningOperationStatusExtensions.CompletedCode, snap.OperationStatus);
+        Assert.Equal(persistedAt, snap.CompletedAtUtc);
     }
 
     [Fact]

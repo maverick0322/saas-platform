@@ -341,7 +341,7 @@ public sealed class ProvisioningOperationProcessor(
         var activationResult = await leaseStore.TryCompleteAndActivateTenantAsync(
             current.Token,
             current.TenantId,
-            completionCheckUtc,
+            timeProvider,
             realProvisioningAdaptersUsed: true,
             realActivationEnabled: true,
             cancellationToken);
@@ -355,26 +355,55 @@ public sealed class ProvisioningOperationProcessor(
                 LogAndReturnLeaseLost(current, ProvisioningStage.IdentityPreparation),
 
             TenantActivationStatus.TransientFailure or TenantActivationStatus.UncertainCommit =>
-                await ReleaseRetryableFailureAsync(
-                    current,
-                    markStageVerificationRequired: null,
-                    errorCode: activationResult.ErrorCode ?? "ACTIVATION_TRANSIENT_FAILURE",
-                    errorSummary: activationResult.ErrorSummary
-                        ?? "Transient error finalizing atomic tenant activation.",
-                    utcNow: completionCheckUtc,
-                    forceManualIntervention: false,
-                    outcomeWhenReleased: ProvisioningCycleOutcome.DeferredRetry,
-                    lastStage: ProvisioningStage.IdentityPreparation,
-                    cancellationToken: cancellationToken),
+                await HandleUncertainOrTransientActivationFailureAsync(current, activationResult, cancellationToken),
 
             TenantActivationStatus.PrerequisiteUnmet or TenantActivationStatus.IncompatibleState =>
-                await ReleaseActivationConflictAsync(current, activationResult, completionCheckUtc, cancellationToken),
+                await ReleaseActivationConflictAsync(current, activationResult, timeProvider.GetUtcNow().ToUniversalTime(), cancellationToken),
 
             _ => throw new ArgumentOutOfRangeException(
                 nameof(activationResult),
                 activationResult.Status,
                 "Unsupported tenant activation status.")
         };
+    }
+
+    private async Task<ProvisioningCycleResult> HandleUncertainOrTransientActivationFailureAsync(
+        AcquiredProvisioningOperation current,
+        TenantActivationResult activationResult,
+        CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+
+        var releaseResult = await ReleaseRetryableFailureAsync(
+            current,
+            markStageVerificationRequired: null,
+            errorCode: activationResult.ErrorCode ?? "ACTIVATION_TRANSIENT_FAILURE",
+            errorSummary: activationResult.ErrorSummary
+                ?? "Transient error finalizing atomic tenant activation.",
+            utcNow: timeProvider.GetUtcNow().ToUniversalTime(),
+            forceManualIntervention: false,
+            outcomeWhenReleased: ProvisioningCycleOutcome.DeferredRetry,
+            lastStage: ProvisioningStage.IdentityPreparation,
+            cancellationToken: cancellationToken);
+
+        // Si el release cercado no afectó filas, verificar en conexión fresca si la operación ya completó antes de declarar pérdida de lease.
+        if (releaseResult.Outcome == ProvisioningCycleOutcome.LeaseLost)
+        {
+            var reconciled = await leaseStore.InspectActivationOutcomeAfterUncertainCommitAsync(
+                current.Token.OperationId,
+                current.TenantId,
+                cancellationToken);
+
+            if (reconciled.Succeeded)
+            {
+                return LogAndReturnCompleted(current, reconciled);
+            }
+        }
+
+        return releaseResult;
     }
 
     private ProvisioningCycleResult LogAndReturnCompleted(

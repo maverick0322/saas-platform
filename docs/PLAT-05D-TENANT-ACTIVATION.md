@@ -1,6 +1,6 @@
 # PLAT-05D — Activación efectiva y atómica de clínicas
 
-- **Dictamen:** `PLAT05D_IMPLEMENTATION_PASS_WITH_CONDITIONS` *(implementación y validación completa en `saas-platform` con PostgreSQL 17 real, `248/248` pruebas aprobadas en `.NET 10` y `docker build` + `/health/live` + `/health/ready` verificados; permanecen pendientes la acreditación del respaldo criptográfico `H-04` y la integración real extremo a extremo con `Clinical`, `Identity`, `CloudNativePG` y `INFRA-PLAT-05C`, por lo que **no** se declara `INTEGRATION_PASS`)*
+- **Dictamen:** `PLAT05D_FIX_LOCAL_PASS` *(ronda de correcciones focalizadas `A-01` a `A-04` sobre PR #24 en `saas-platform`: `266/266` pruebas aprobadas en `.NET 10` con PostgreSQL 17 real y `docker build` validado; permanecen pendientes la acreditación del respaldo criptográfico `H-04` antes de `EnsureClinicalTenantReady` y la integración real extremo a extremo con `Clinical`, `Identity`, `CloudNativePG` e `INFRA-PLAT-05C`, por lo que **no** se declara `INTEGRATION_PASS`)*
 - **Repositorio:** `maverick0322/saas-platform`
 - **Rama de trabajo:** `feature/plat-05d-tenant-activation`
 - **Commit base (`origin/develop`):** `23517fb325b3303a83b33a4052c61043a4ee009e` *(CI `46310500135`, SUCCESS, `224/224` pruebas)*
@@ -51,7 +51,7 @@ Implementados de forma compartida y sin duplicación en [`TenantActivationPrereq
 3. Correspondencia exacta `operation.tenant_id == expectedTenantId` (`TENANT_OPERATION_MISMATCH`).
 4. Operación en `IN_PROGRESS` con *lease* vigente y `lease_version` coincidente (`LeaseLost`).
 5. `InfrastructureInstance` en `CONFIRMED` (`INFRASTRUCTURE_STAGE_NOT_CONFIRMED`).
-6. `InfrastructureResourceRef` válida no vacía con estructura `namespace/cluster@uid` sanitizada (`INVALID_INFRASTRUCTURE_REF`).
+6. `InfrastructureResourceRef` válida y unificada mediante [`InfrastructureResourceReference`](../src/Saas.Platform.Api/Domain/InfrastructureResourceReference.cs) (reutilizada sin acoplamiento por `Tenant.CanActivate` y `CloudNativePgClusterSpec`: formato estricto `{namespace}/{cluster}@{uid}`, etiquetas DNS-1123 y token UID sin espacios ni separadores duplicados, `INVALID_INFRASTRUCTURE_REF`).
 7. `ServiceDatabases` en `CONFIRMED` (`SERVICE_DATABASES_STAGE_NOT_CONFIRMED`).
 8. `ClinicalPreparation` en `CONFIRMED` (`CLINICAL_STAGE_NOT_CONFIRMED`).
 9. `ClinicalMigrationVersion` válida y sanitizada (`INVALID_CLINICAL_MIGRATION_VERSION`).
@@ -66,12 +66,12 @@ Implementados de forma compartida y sin duplicación en [`TenantActivationPrereq
 ## 4. Frontera transaccional, *fencing* e incertidumbre de commit
 
 - **Aislamiento de llamadas externas:** ninguna llamada Kubernetes API, PostgreSQL de tenant/servicio ni gRPC (`Clinical` / `Identity`) se ejecuta dentro de la transacción de activación.
-- **Orden y atomicidad:** tras bloquear `op -> t`, validar estado, *fence* y prerrequisitos, se ejecuta `UPDATE platform.tenants` (exigiendo `rows == 1`) y luego `UPDATE platform.tenant_provisioning_operations` con predicado cercado completo (`id`, `tenant_id`, `status = 'IN_PROGRESS'`, `lease_owner`, `lease_version`, `lease_until_utc > @utcNow`, exigiendo `rows == 1`). Ante cualquier desajuste o fallo previo al commit se realiza rollback inmediato preservando `PENDIENTE_ADMIN` e `IN_PROGRESS`.
+- **Vigencia temporal efectiva tras bloqueos (`A-01`) y atomicidad:** la apertura de conexión, inicio de transacción y adquisición de bloqueos en orden `operation -> tenant` quedan dentro de tratamiento específico de errores. El instante `effectiveUtcNow` se evalúa mediante `TimeProvider` **después** de adquirir ambos bloqueos de fila y se re-verifica antes del `UPDATE` final de la operación (`lease_until_utc > @leaseCheckUtcNow`, exigiendo `1` fila en `tenants` y `1` fila en `tenant_provisioning_operations`); si el *lease* expira durante la espera del bloqueo o falla antes del commit, se ejecuta rollback completo sin modificar ninguna entidad y sin tragar excepciones inesperadas de programación.
 - **Idempotencia coherente:** si la pareja ya figura en `ACTIVA` + `COMPLETED` con `completed_at_utc` poblado, devuelve `AlreadyCompleted` conservando intactos `completed_at_utc` y los sellos de concurrencia. Si existe divergencia (`ACTIVA` sin `COMPLETED` o `COMPLETED` sin `ACTIVA`), falla de forma cerrada (`INCONSISTENT_ACTIVATION_STATE`).
-- **Commit incierto (`NpgsqlException` / `TimeoutException` / `IOException` / `PostgresException` transitorio durante `CommitAsync`):** [`InspectActivationOutcomeAfterUncertainCommitAsync`](../src/Saas.Platform.Api/Features/Provisioning/ProvisioningLeaseStore.cs) abre una **conexión nueva** para inspeccionar el estado durable:
-  - Si `ACTIVA` + `COMPLETED`: concluye `AlreadyCompleted` sin alterar `completed_at_utc` ni re-ejecutar etapas externas.
-  - Si `PENDIENTE_ADMIN` + no `COMPLETED`: devuelve `TransientFailure` (`ACTIVATION_COMMIT_NOT_PERSISTED`) y `ProvisioningOperationProcessor` libera el *lease* en `FAILED_RETRYABLE` manteniendo todas las etapas `CONFIRMED`, por lo que el siguiente reintento ejecuta únicamente la transición final sin duplicar llamadas externas.
-  - Si la inspección falla: devuelve `UncertainCommit` (`ACTIVATION_UNCERTAIN_COMMIT`) y programa reintento acotado dentro de `MaxTotalAttempts` manteniendo las etapas confirmadas.
+- **Commit incierto (`A-02` — `NpgsqlException` / `TimeoutException` / `IOException` / `OperationCanceledException` / `PostgresException` transitorio durante `CommitAsync`):** tras descartar/cerrar de forma segura el identificador original de transacción/conexión, [`InspectActivationOutcomeAfterUncertainCommitAsync`](../src/Saas.Platform.Api/Features/Provisioning/ProvisioningLeaseStore.cs) abre una **conexión nueva** con `SET LOCAL lock_timeout` acotado (`2s` por defecto) y ejecuta `SELECT ... FOR SHARE OF op, t`:
+  - Si `ACTIVA` + `COMPLETED`: concluye `AlreadyCompleted` sin alterar `completed_at_utc`, sin asumir rollback (incluso ante cancelación en `CommitAsync`) y sin sobrescribir la operación completada en el procesador.
+  - Si la transacción previa sigue manteniendo el bloqueo más allá de `lock_timeout` (`55P03`) o la conexión nueva no alcanza PostgreSQL: devuelve `UncertainCommit` (`ACTIVATION_UNCERTAIN_COMMIT` / `ACTIVATION_COMMIT_CANCELLED_UNCERTAIN`), nunca declara rollback prematuro y programa reintento acotado preservando las etapas `CONFIRMED`.
+  - Si `FOR SHARE` desbloquea tras rollback confirmado (`PENDIENTE_ADMIN` y no `COMPLETED`): concluye `TransientFailure` (`ACTIVATION_COMMIT_NOT_PERSISTED`) y reintenta únicamente la transición final sin repetir etapas externas.
 
 ---
 
@@ -89,9 +89,12 @@ El comando existente `--mode=resume-operation --operation-id=<uuid>` ([`ResumePr
 ## 6. Bloqueo expreso de respaldo criptográfico (`H-04`)
 
 > [!IMPORTANT]
-> **Condición bloqueante `H-04`:** `PLAT-05D` **no** implementa ni simula respaldo criptográfico externo de claves AES clínicas, **no** incorpora HashiCorp Vault, almacenamiento propio de claves en Platform ni banderas booleanas falsas de respaldo. Mientras el procedimiento ratificado de respaldo criptográfico acreditado no quede integrado y verificado en `saas-infra` / `Clinical`, `ProvisioningWorker:RealActivationEnabled` **debe permanecer en `false`** antes de habilitar clientes o clínicas reales en integración/producción.
+> **Condición bloqueante `H-04`:** `PLAT-05D` **no** implementa ni simula respaldo criptográfico externo de claves AES clínicas, **no** incorpora HashiCorp Vault, almacenamiento propio de claves en Platform ni banderas booleanas ficticias de acreditación.
 >
-> **Punto exacto de inserción futura:** [`TenantActivationPrerequisites`](../src/Saas.Platform.Api/Domain/TenantActivationPrerequisites.cs) + [`Tenant.ValidateActivationPrerequisites`](../src/Saas.Platform.Api/Domain/Tenant.cs) y su llamada desde `ProvisioningLeaseStore.EvaluateActivationLockState` (justo junto a la verificación de `ClinicalEncryptionKeyVersion` y `ClinicalEncryptionKeyFingerprint`).
+> - **Dónde debe acreditarse el respaldo (`ClinicalPreparation`):** el respaldo acreditado de cada clave AES clínica debe ocurrir **antes de invocar `ClinicalProvisioningService.EnsureClinicalTenantReady`** (durante [`ClinicalPreparationStageHandler`](../src/Saas.Platform.Api/Features/Provisioning/ClinicalPreparationStageHandler.cs) / [`ClinicalEncryptionKeyProvisioner`](../src/Saas.Platform.Api/Features/Provisioning/ClinicalEncryptionKeyProvisioner.cs)).
+> - **Alcance acotado de la verificación previa a activación:** cualquier comprobación posterior previa a la activación en `PLAT-05D` (sobre [`TenantActivationPrerequisites`](../src/Saas.Platform.Api/Domain/TenantActivationPrerequisites.cs), [`Tenant.ValidateActivationPrerequisites`](../src/Saas.Platform.Api/Domain/Tenant.cs) y `ProvisioningLeaseStore.EvaluateActivationLockState`) constituye **como máximo una verificación complementaria**, nunca la compuerta primaria de respaldo.
+> - **Por qué `RealActivationEnabled = false` no basta por sí solo:** `ProvisioningWorker:RealActivationEnabled = false` detiene únicamente la transición final `PENDIENTE_ADMIN -> ACTIVA` tras confirmarse las etapas; **no impide por sí mismo ejecutar `ClinicalPreparation`** ni invocar `ClinicalProvisioningService.EnsureClinicalTenantReady`.
+> - **Mandato operativo vigente:** **el Worker real debe permanecer detenido (`ProvisioningWorker:Enabled = false`) mientras `H-04` no esté resuelto**.
 
 ---
 
@@ -102,24 +105,21 @@ El comando existente `--mode=resume-operation --operation-id=<uuid>` ([`ResumePr
 - **Compilación `.NET 10` (`mcr.microsoft.com/dotnet/sdk:10.0.402-noble`):**
   - `dotnet build Saas.Platform.sln --configuration Release --no-restore`: **`Build succeeded. 0 Warning(s), 0 Error(s)`**.
 - **Suite completa de pruebas:**
-  - `dotnet test Saas.Platform.sln --configuration Release --no-build --verbosity minimal`: **`Passed! - Failed: 0, Passed: 248, Skipped: 0, Total: 248`** (`224` previas + `24` pruebas nuevas de `PLAT-05D` en [`TenantDomainValidationTests.cs`](../tests/Saas.Platform.Tests/TenantDomainValidationTests.cs) y [`Plat05dTenantActivationIntegrationTests.cs`](../tests/Saas.Platform.Tests/Plat05dTenantActivationIntegrationTests.cs)).
-- **Imagen Docker y salud de arranque en modo `Api` (`ProvisioningWorker:Enabled=false`, `RealActivationEnabled=false`):**
-  - `docker build -t saas-platform:plat-05d-check .`: exitoso.
-  - `GET /health/live`: HTTP `200` (`{"status":"Healthy","service":"saas-platform","probe":"live","scope":"process-only"}`).
-  - `GET /health/ready`: HTTP `200` (`{"status":"Healthy","service":"saas-platform","probe":"ready","scope":"process-only"}`).
-  - Contenedor e imagen temporal eliminados tras la comprobación.
+  - `dotnet test Saas.Platform.sln --configuration Release --no-build --verbosity minimal`: **`Passed! - Failed: 0, Passed: 266, Skipped: 0, Total: 266`** (`224` base `develop` + `24` de `PLAT-05D` + `18` pruebas de regresión y casos negativos de `PLAT-05D-FIX` en [`TenantDomainValidationTests.cs`](../tests/Saas.Platform.Tests/TenantDomainValidationTests.cs) y [`Plat05dTenantActivationIntegrationTests.cs`](../tests/Saas.Platform.Tests/Plat05dTenantActivationIntegrationTests.cs)).
+- **Imagen Docker (`Dockerfile`):**
+  - `docker build -t saas-platform:plat-05d-fix-check .`: exitoso (imagen temporal eliminada tras validar; endpoints `/health/live` y `/health/ready` en HTTP `200` validados en la ronda previa sobre el mismo `Api`).
 - **Integridad del contrato Protobuf:** `git hash-object docs/contracts/proto/platform_clinical/v1/platform_clinical.proto` = `f6f9c4b5acc71dc15a6a60d089a5dd401b9e9202`.
 
 ### 7.2. Matriz de cobertura y frontera real vs simulado
 
 | Escenario | Entorno de prueba | Resultado |
 |---|---|---|
-| 14 prerrequisitos individuales y reglas de `Tenant.CanActivate` / `ProvisioningWorkerOptions.Validate` | Unitaria en memoria | Probado (`Passed`) |
+| 14 prerrequisitos individuales, `InfrastructureResourceReference` y 12 casos negativos malformados (`Tenant.CanActivate` y `CloudNativePgClusterSpec`) | Unitaria en memoria | Probado (`Passed`) |
 | Activación atómica `PENDIENTE_ADMIN -> ACTIVA` + `IN_PROGRESS -> COMPLETED` + limpieza de errores/lease | PostgreSQL 17 real (Testcontainers) | Probado (`Passed`) |
-| Rollback conjunto al inyectar fallo entre `UPDATE` y `CommitAsync` | PostgreSQL 17 real (Testcontainers) | Probado (`Passed`) |
-| Exclusión por *lease* expirado y `lease_version` obsoleta | PostgreSQL 17 real (Testcontainers) | Probado (`Passed`) |
+| Rollback conjunto con fallo de transporte previo al commit y propagación limpia de excepción inesperada | PostgreSQL 17 real + fallo inyectado | Probado (`Passed`) |
+| Expiración del *lease* mientras esperaba bloqueo `FOR UPDATE` desde una segunda conexión real, *lease* vencido y `lease_version` obsoleta | PostgreSQL 17 real (Testcontainers) | Probado (`Passed`) |
 | Idempotencia en pareja coherente `ACTIVA` + `COMPLETED` preservando `completed_at_utc` | PostgreSQL 17 real (Testcontainers) | Probado (`Passed`) |
-| Reconciliación de commit incierto (persistido vs abortado con reintento sin duplicar etapas) | PostgreSQL 17 real (Testcontainers) | Probado (`Passed`) |
+| Commit incierto: confirmado con pérdida de ACK, rollback confirmado, bloqueo vivo (`lock_timeout` -> `UncertainCommit`), imposibilidad de reconectar y cancelación en `CommitAsync` | PostgreSQL 17 real + fallos de transporte/cancelación inyectados | Probado (`Passed`) |
 | Rechazo de ejecutor simulado (`SupportsRealProvisioning = false`) y preservación de `RealActivationEnabled = false` | PostgreSQL 17 real (Testcontainers) | Probado (`Passed`) |
 | Continuidad acotada `--mode=resume-operation` para `REAL_ACTIVATION_NOT_ENABLED`, guardas (`FAILED_TERMINAL`, `RealActivationDisabled`) y cero re-ejecución de etapas externas | PostgreSQL 17 real (Testcontainers) | Probado (`Passed`) |
 | Visibilidad `MayAuthenticate` en `GetTenantAccessStateHandler`, `GetTenantByIdHandler` y `TenantAccessGrpcService` sobre Kestrel HTTP/2 antes y después del commit | PostgreSQL 17 real + Kestrel real | Probado (`Passed`) |
@@ -129,5 +129,5 @@ El comando existente `--mode=resume-operation --operation-id=<uuid>` ([`ResumePr
 
 ## 8. Riesgos residuales y handoff posterior
 
-- **Riesgo bloqueante (`H-04`):** habilitar `RealActivationEnabled = true` sin haber acreditado respaldo externo de la clave AES de Clinical deja sin respaldo independiente los datos clínicos cifrados; la configuración segura permanece `false` por defecto.
+- **Riesgo bloqueante (`H-04`):** habilitar el Worker (`ProvisioningWorker:Enabled = true`) con adaptadores reales antes de resolver el respaldo criptográfico acreditado permitiría ejecutar `ClinicalPreparation` y `EnsureClinicalTenantReady` sin respaldo externo de la clave AES, incluso si `RealActivationEnabled` estuviera en `false`. Por ello tanto `ProvisioningWorker:Enabled` como `ProvisioningWorker:RealActivationEnabled` permanecen en `false` hasta integrar y verificar el mecanismo ratificado previo a `EnsureClinicalTenantReady` (y su verificación complementaria en activación).
 - **Dependencias interservicios en laboratorio:** `saas-clinical` ya implementó `EnsureClinicalTenantReady` (`CLINICAL-03-FIX`, PR #5), pero resta completar `INFRA-PLAT-05C` (Secrets PKI, RBAC y Secret `Opaque` de claves AES), actualizar `saas-identity` a gRPC TLS (`https://`) con montaje `/etc/saas/pki/postgresql/` y ejecutar la integración real extremo a extremo antes de habilitar la activación efectiva en laboratorio o producción.

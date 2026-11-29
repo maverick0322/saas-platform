@@ -287,10 +287,54 @@ public sealed class TenantDomainValidationTests
             _ => throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null)
         };
 
-        var eligible = tenant.CanActivate(testedPrereq, out var unmet);
+        var eligible = tenant.CanActivate(
+            testedPrereq,
+            out var unmet);
 
         Assert.False(eligible);
         Assert.Contains(unmet, error => error.Field == expectedField && error.Code == expectedCode);
+    }
+
+    [Theory]
+    [InlineData(" saas-tenant-databases/pg-clinica@uid-1")]
+    [InlineData("saas-tenant-databases/pg-clinica@uid-1 ")]
+    [InlineData("saas-tenant-databases/pg clinica@uid-1")]
+    [InlineData("a/b/pg-clinica@uid-1")]
+    [InlineData("saas-tenant-databases/pg-clinica@uid@extra")]
+    [InlineData("Saas-Namespace/pg-clinica@uid-1")]
+    [InlineData("saas-tenant-databases/PG_Clinica@uid-1")]
+    [InlineData("-invalid/pg-clinica@uid-1")]
+    [InlineData(" /pg-clinica@uid-1")]
+    [InlineData("saas-tenant-databases/ @uid-1")]
+    [InlineData("saas-tenant-databases/pg-clinica@ ")]
+    [InlineData("saas-tenant-databases/pg-clinica@uid with space")]
+    public void InfrastructureResourceReference_And_TenantCanActivate_RejectMalformedReferencesConsistently(
+        string malformedRef)
+    {
+        Tenant.TryRegister(
+            "clinica-ref-check",
+            "Clínica Validación Referencia",
+            "contacto@clinica-ref.test",
+            10,
+            FixedUtcNow,
+            out var tenant,
+            out _);
+
+        Assert.NotNull(tenant);
+
+        Assert.False(CloudNativePgClusterSpec.TryParseTechnicalReference(malformedRef, out _, out _, out _));
+
+        var prerequisites = CreateValidPrerequisites() with
+        {
+            InfrastructureResourceRef = malformedRef
+        };
+
+        var eligible = tenant.CanActivate(prerequisites, out var unmet);
+
+        Assert.False(eligible);
+        Assert.Contains(unmet, e =>
+            e.Field == nameof(TenantActivationPrerequisites.InfrastructureResourceRef)
+            && e.Code == "INVALID_INFRASTRUCTURE_REF");
     }
 
     [Theory]

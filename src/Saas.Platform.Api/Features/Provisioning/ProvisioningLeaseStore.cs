@@ -588,42 +588,53 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
+    private static readonly TimeSpan DefaultUncertainCommitReconciliationLockTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan DefaultUncertainCommitReconciliationTimeout = TimeSpan.FromSeconds(5);
+
     public Task<TenantActivationResult> TryCompleteAndActivateTenantAsync(
         ProvisioningLeaseToken token,
         Guid expectedTenantId,
-        DateTimeOffset utcNow,
+        TimeProvider timeProvider,
         bool realProvisioningAdaptersUsed,
         bool realActivationEnabled,
         CancellationToken cancellationToken) =>
         TryCompleteAndActivateTenantAsync(
             token,
             expectedTenantId,
-            utcNow,
+            timeProvider,
             realProvisioningAdaptersUsed,
             realActivationEnabled,
             cancellationToken,
             beforeCommitHook: null,
-            commitOverride: null);
+            commitOverride: null,
+            reconciliationConnectionStringOverride: null,
+            reconciliationLockTimeoutOverride: null);
 
     internal async Task<TenantActivationResult> TryCompleteAndActivateTenantAsync(
         ProvisioningLeaseToken token,
         Guid expectedTenantId,
-        DateTimeOffset utcNow,
+        TimeProvider timeProvider,
         bool realProvisioningAdaptersUsed,
         bool realActivationEnabled,
         CancellationToken cancellationToken,
         Func<CancellationToken, Task>? beforeCommitHook,
-        Func<NpgsqlTransaction, CancellationToken, Task>? commitOverride = null)
+        Func<NpgsqlTransaction, CancellationToken, Task>? commitOverride = null,
+        string? reconciliationConnectionStringOverride = null,
+        TimeSpan? reconciliationLockTimeoutOverride = null)
     {
         ArgumentNullException.ThrowIfNull(token);
-        var nowUtc = utcNow.ToUniversalTime();
+        ArgumentNullException.ThrowIfNull(timeProvider);
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+        NpgsqlConnection? connection = null;
+        NpgsqlTransaction? transaction = null;
+        var committedOrHandedOff = false;
 
         try
         {
+            connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+
             // Orden determinístico de bloqueos (operation -> tenant) para prevenir deadlocks.
             var opRow = await LockOperationForActivationAsync(connection, transaction, token.OperationId, cancellationToken);
             if (opRow is null)
@@ -651,11 +662,14 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                     "Tenant record was not found during final activation.");
             }
 
+            // A-01: Evaluar la vigencia efectiva del lease DESPUÉS de adquirir ambos bloqueos.
+            var effectiveUtcNow = timeProvider.GetUtcNow().ToUniversalTime();
+
             var validationOutcome = EvaluateActivationLockState(
                 opRow,
                 tenantRow,
                 token,
-                nowUtc,
+                effectiveUtcNow,
                 realProvisioningAdaptersUsed,
                 realActivationEnabled);
 
@@ -669,7 +683,7 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                 connection,
                 transaction,
                 tenantRow.TenantId,
-                nowUtc,
+                effectiveUtcNow,
                 cancellationToken);
 
             if (!tenantActivated)
@@ -680,12 +694,19 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                     "Tenant row could not transition atomically from PENDIENTE_ADMIN to ACTIVA.");
             }
 
+            // Re-verificar la vigencia temporal justo antes de confirmar la operación cercada.
+            var postTenantUpdateUtcNow = timeProvider.GetUtcNow().ToUniversalTime();
+            var finalLeaseCheckUtcNow = postTenantUpdateUtcNow > effectiveUtcNow
+                ? postTenantUpdateUtcNow
+                : effectiveUtcNow;
+
             var operationCompleted = await UpdateOperationCompletedAsync(
                 connection,
                 transaction,
                 token,
                 tenantRow.TenantId,
-                nowUtc,
+                effectiveUtcNow,
+                finalLeaseCheckUtcNow,
                 cancellationToken);
 
             if (!operationCompleted)
@@ -699,69 +720,77 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                 await beforeCommitHook(cancellationToken);
             }
 
+            committedOrHandedOff = true;
             return await CommitActivationTransactionAsync(
+                connection,
                 transaction,
                 token.OperationId,
                 expectedTenantId,
-                nowUtc,
+                effectiveUtcNow,
                 commitOverride,
+                reconciliationConnectionStringOverride,
+                reconciliationLockTimeoutOverride,
                 cancellationToken);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!committedOrHandedOff)
         {
             await SafeRollbackAsync(transaction);
             throw;
         }
-        catch (PostgresException ex) when (IsTransientPostgresFailure(ex))
+        catch (PostgresException ex) when (!committedOrHandedOff && IsTransientPostgresFailure(ex))
         {
             await SafeRollbackAsync(transaction);
             return TenantActivationResult.TransientFailure(
                 "ACTIVATION_TRANSIENT_FAILURE",
                 $"Transient PostgreSQL conflict ({ex.SqlState}) during tenant activation; safe to retry.");
         }
-        catch (PostgresException ex)
+        catch (PostgresException ex) when (!committedOrHandedOff)
         {
             await SafeRollbackAsync(transaction);
             return TenantActivationResult.IncompatibleState(
                 "ACTIVATION_DB_CONSTRAINT_CONFLICT",
                 $"PostgreSQL rejected tenant activation ({ex.SqlState}).");
         }
-        catch (NpgsqlException)
+        catch (NpgsqlException) when (!committedOrHandedOff)
         {
             await SafeRollbackAsync(transaction);
             return TenantActivationResult.TransientFailure(
                 "ACTIVATION_TRANSIENT_FAILURE",
                 "PostgreSQL connection error before committing tenant activation; safe to retry.");
         }
-        catch (TimeoutException)
+        catch (TimeoutException) when (!committedOrHandedOff)
         {
             await SafeRollbackAsync(transaction);
             return TenantActivationResult.TransientFailure(
                 "ACTIVATION_TRANSIENT_FAILURE",
                 "Database timeout before committing tenant activation; safe to retry.");
         }
-        catch (IOException)
+        catch (IOException) when (!committedOrHandedOff)
         {
             await SafeRollbackAsync(transaction);
             return TenantActivationResult.TransientFailure(
                 "ACTIVATION_TRANSIENT_FAILURE",
                 "I/O failure before committing tenant activation; safe to retry.");
         }
-        catch (Exception)
+        finally
         {
-            await SafeRollbackAsync(transaction);
-            return TenantActivationResult.TransientFailure(
-                "ACTIVATION_PRECOMMIT_ABORTED",
-                "Activation transaction aborted prior to commit; database state rolled back cleanly.");
+            if (!committedOrHandedOff)
+            {
+                await SafeRollbackAsync(transaction);
+                await SafeDisposeAsync(transaction, connection);
+            }
         }
     }
 
     private async Task<TenantActivationResult> CommitActivationTransactionAsync(
+        NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid operationId,
         Guid expectedTenantId,
-        DateTimeOffset nowUtc,
+        DateTimeOffset effectiveUtcNow,
         Func<NpgsqlTransaction, CancellationToken, Task>? commitOverride,
+        string? reconciliationConnectionStringOverride,
+        TimeSpan? reconciliationLockTimeoutOverride,
         CancellationToken cancellationToken)
     {
         try
@@ -775,40 +804,124 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                 await transaction.CommitAsync(cancellationToken);
             }
 
-            return TenantActivationResult.Activated(nowUtc);
+            await SafeDisposeAsync(transaction, connection);
+            return TenantActivationResult.Activated(effectiveUtcNow);
         }
         catch (OperationCanceledException)
         {
-            throw;
+            // No asumir rollback automáticamente si la cancelación ocurrió durante CommitAsync.
+            await SafeDisposeAsync(transaction, connection);
+            return await ReconcileAfterUncertainCommitAsync(
+                operationId,
+                expectedTenantId,
+                reconciliationConnectionStringOverride,
+                reconciliationLockTimeoutOverride,
+                cancelledDuringCommit: true);
+        }
+        catch (PostgresException ex) when (IsTransientPostgresFailure(ex))
+        {
+            await SafeRollbackAsync(transaction);
+            await SafeDisposeAsync(transaction, connection);
+            return await ReconcileAfterUncertainCommitAsync(
+                operationId,
+                expectedTenantId,
+                reconciliationConnectionStringOverride,
+                reconciliationLockTimeoutOverride,
+                cancelledDuringCommit: false);
         }
         catch (PostgresException ex)
         {
             await SafeRollbackAsync(transaction);
-            return IsTransientPostgresFailure(ex)
-                ? await InspectActivationOutcomeAfterUncertainCommitAsync(operationId, expectedTenantId, cancellationToken)
-                : TenantActivationResult.IncompatibleState(
-                    "ACTIVATION_DB_CONSTRAINT_CONFLICT",
-                    $"PostgreSQL rejected commit of tenant activation ({ex.SqlState}).");
+            await SafeDisposeAsync(transaction, connection);
+            return TenantActivationResult.IncompatibleState(
+                "ACTIVATION_DB_CONSTRAINT_CONFLICT",
+                $"PostgreSQL rejected commit of tenant activation ({ex.SqlState}).");
         }
         catch (NpgsqlException)
         {
-            return await InspectActivationOutcomeAfterUncertainCommitAsync(operationId, expectedTenantId, cancellationToken);
+            await SafeDisposeAsync(transaction, connection);
+            return await ReconcileAfterUncertainCommitAsync(
+                operationId,
+                expectedTenantId,
+                reconciliationConnectionStringOverride,
+                reconciliationLockTimeoutOverride,
+                cancelledDuringCommit: false);
         }
         catch (TimeoutException)
         {
-            return await InspectActivationOutcomeAfterUncertainCommitAsync(operationId, expectedTenantId, cancellationToken);
+            await SafeDisposeAsync(transaction, connection);
+            return await ReconcileAfterUncertainCommitAsync(
+                operationId,
+                expectedTenantId,
+                reconciliationConnectionStringOverride,
+                reconciliationLockTimeoutOverride,
+                cancelledDuringCommit: false);
         }
         catch (IOException)
         {
-            return await InspectActivationOutcomeAfterUncertainCommitAsync(operationId, expectedTenantId, cancellationToken);
+            await SafeDisposeAsync(transaction, connection);
+            return await ReconcileAfterUncertainCommitAsync(
+                operationId,
+                expectedTenantId,
+                reconciliationConnectionStringOverride,
+                reconciliationLockTimeoutOverride,
+                cancelledDuringCommit: false);
+        }
+        catch
+        {
+            await SafeRollbackAsync(transaction);
+            await SafeDisposeAsync(transaction, connection);
+            throw;
         }
     }
+
+    private async Task<TenantActivationResult> ReconcileAfterUncertainCommitAsync(
+        Guid operationId,
+        Guid expectedTenantId,
+        string? connectionStringOverride,
+        TimeSpan? lockTimeoutOverride,
+        bool cancelledDuringCommit)
+    {
+        using var reconcileCts = new CancellationTokenSource(DefaultUncertainCommitReconciliationTimeout);
+        var reconciled = await InspectActivationOutcomeAfterUncertainCommitAsync(
+            operationId,
+            expectedTenantId,
+            lockTimeoutOverride ?? DefaultUncertainCommitReconciliationLockTimeout,
+            connectionStringOverride,
+            reconcileCts.Token);
+
+        if (cancelledDuringCommit
+            && reconciled.Status == TenantActivationStatus.UncertainCommit)
+        {
+            return TenantActivationResult.UncertainCommit(
+                "ACTIVATION_COMMIT_CANCELLED_UNCERTAIN",
+                "Activation commit was cancelled and outcome could not be determined immediately; verification retry scheduled without duplicating stages.");
+        }
+
+        return reconciled;
+    }
+
+    internal Task<TenantActivationResult> InspectActivationOutcomeAfterUncertainCommitAsync(
+        Guid operationId,
+        Guid expectedTenantId,
+        CancellationToken cancellationToken) =>
+        InspectActivationOutcomeAfterUncertainCommitAsync(
+            operationId,
+            expectedTenantId,
+            DefaultUncertainCommitReconciliationLockTimeout,
+            connectionStringOverride: null,
+            cancellationToken);
 
     internal async Task<TenantActivationResult> InspectActivationOutcomeAfterUncertainCommitAsync(
         Guid operationId,
         Guid expectedTenantId,
+        TimeSpan lockTimeout,
+        string? connectionStringOverride,
         CancellationToken cancellationToken)
     {
+        var effectiveConnectionString = connectionStringOverride ?? _connectionString;
+        var lockTimeoutMs = Math.Clamp((int)Math.Ceiling(lockTimeout.TotalMilliseconds), 50, 10_000);
+
         const string inspectSql = """
             SELECT op.tenant_id,
                    op.status,
@@ -816,20 +929,28 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                    t.operational_state
             FROM platform.tenant_provisioning_operations AS op
             INNER JOIN platform.tenants AS t ON t.id = op.tenant_id
-            WHERE op.id = @operationId;
+            WHERE op.id = @operationId
+            FOR SHARE OF op, t;
             """;
 
         try
         {
-            await using var freshConnection = new NpgsqlConnection(_connectionString);
+            await using var freshConnection = new NpgsqlConnection(effectiveConnectionString);
             await freshConnection.OpenAsync(cancellationToken);
+            await using var transaction = await freshConnection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
 
-            await using var command = new NpgsqlCommand(inspectSql, freshConnection);
+            await using (var lockTimeoutCommand = new NpgsqlCommand($"SET LOCAL lock_timeout = '{lockTimeoutMs}ms';", freshConnection, transaction))
+            {
+                await lockTimeoutCommand.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            await using var command = new NpgsqlCommand(inspectSql, freshConnection, transaction);
             command.Parameters.AddWithValue("operationId", operationId);
 
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
             {
+                await SafeRollbackAsync(transaction);
                 return TenantActivationResult.IncompatibleState(
                     "OPERATION_NOT_FOUND",
                     "Provisioning operation could not be located when verifying uncertain commit.");
@@ -839,6 +960,9 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
             var status = ProvisioningOperationStatusExtensions.ParseCode(reader.GetString(1));
             var completedAtUtc = reader.IsDBNull(2) ? (DateTimeOffset?)null : reader.GetFieldValue<DateTimeOffset>(2);
             var operationalState = TenantOperationalStateExtensions.ParseCode(reader.GetString(3));
+
+            await reader.CloseAsync();
+            await transaction.CommitAsync(cancellationToken);
 
             if (tenantId != expectedTenantId)
             {
@@ -859,7 +983,7 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
             {
                 return TenantActivationResult.TransientFailure(
                     "ACTIVATION_COMMIT_NOT_PERSISTED",
-                    "Verified on a fresh connection that atomic activation did not commit; safe to retry activation without re-running confirmed stages.");
+                    "Verified with row-share lock on a fresh connection that atomic activation did not persist; safe to retry activation without re-running confirmed stages.");
             }
 
             return TenantActivationResult.IncompatibleState(
@@ -868,7 +992,18 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         }
         catch (OperationCanceledException)
         {
-            throw;
+            return BuildUncertainCommitResult();
+        }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.LockNotAvailable || IsTransientPostgresFailure(ex))
+        {
+            // Bloqueo aún retenido por la transacción previa o contención transitoria: nunca declarar rollback.
+            return BuildUncertainCommitResult();
+        }
+        catch (PostgresException ex)
+        {
+            return TenantActivationResult.IncompatibleState(
+                "ACTIVATION_DB_CONSTRAINT_CONFLICT",
+                $"Unexpected PostgreSQL state during uncertain-commit reconciliation ({ex.SqlState}).");
         }
         catch (NpgsqlException)
         {
@@ -1063,14 +1198,15 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         NpgsqlTransaction transaction,
         ProvisioningLeaseToken token,
         Guid tenantId,
-        DateTimeOffset nowUtc,
+        DateTimeOffset completedAtUtc,
+        DateTimeOffset leaseCheckUtcNow,
         CancellationToken cancellationToken)
     {
         const string sql = """
             UPDATE platform.tenant_provisioning_operations
             SET status = 'COMPLETED',
-                completed_at_utc = @utcNow,
-                updated_at_utc = @utcNow,
+                completed_at_utc = @completedAtUtc,
+                updated_at_utc = @completedAtUtc,
                 lease_owner = NULL,
                 lease_until_utc = NULL,
                 next_attempt_at_utc = NULL,
@@ -1087,8 +1223,9 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
             """;
 
         await using var command = new NpgsqlCommand(sql, connection, transaction);
-        AddFenceParameters(command, token, nowUtc);
+        AddFenceParameters(command, token, leaseCheckUtcNow);
         command.Parameters.AddWithValue("tenantId", tenantId);
+        command.Parameters.AddWithValue("completedAtUtc", completedAtUtc);
 
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
@@ -1099,8 +1236,13 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
             or PostgresErrorCodes.DeadlockDetected
             or PostgresErrorCodes.LockNotAvailable;
 
-    private static async Task SafeRollbackAsync(NpgsqlTransaction transaction)
+    private static async Task SafeRollbackAsync(NpgsqlTransaction? transaction)
     {
+        if (transaction is null)
+        {
+            return;
+        }
+
         try
         {
             await transaction.RollbackAsync(CancellationToken.None);
@@ -1111,8 +1253,48 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         catch (NpgsqlException)
         {
         }
+        catch (ObjectDisposedException)
+        {
+        }
         catch (InvalidOperationException)
         {
+        }
+    }
+
+    private static async Task SafeDisposeAsync(NpgsqlTransaction? transaction, NpgsqlConnection? connection)
+    {
+        if (transaction is not null)
+        {
+            try
+            {
+                await transaction.DisposeAsync();
+            }
+            catch (NpgsqlException)
+            {
+            }
+            catch (IOException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        if (connection is not null)
+        {
+            try
+            {
+                await connection.DisposeAsync();
+            }
+            catch (NpgsqlException)
+            {
+            }
+            catch (IOException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
         }
     }
 

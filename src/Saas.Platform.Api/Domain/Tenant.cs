@@ -310,23 +310,8 @@ public sealed partial class Tenant
         }
     }
 
-    private static bool IsValidInfrastructureReference(string? value)
-    {
-        if (!IsValidTechnicalReference(value))
-        {
-            return false;
-        }
-
-        var trimmed = value!.Trim();
-        var slashIndex = trimmed.IndexOf('/', StringComparison.Ordinal);
-        if (slashIndex <= 0)
-        {
-            return false;
-        }
-
-        var atIndex = trimmed.IndexOf('@', slashIndex + 1);
-        return atIndex > slashIndex + 1 && atIndex < trimmed.Length - 1;
-    }
+    private static bool IsValidInfrastructureReference(string? value) =>
+        InfrastructureResourceReference.IsValid(value);
 
     private static bool HasValidClinicalEncryptionKeyEvidence(uint? version, byte[]? fingerprint)
     {
