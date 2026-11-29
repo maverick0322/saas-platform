@@ -14,7 +14,8 @@ public enum ProvisioningCycleOutcome
     AwaitingRealActivation = 7,
     InvalidEvidence = 8,
     Completed = 9,
-    ActivationConflict = 10
+    ActivationConflict = 10,
+    AwaitingClinicalKeyBackup = 11
 }
 
 public sealed record ProvisioningCycleResult(
@@ -217,6 +218,19 @@ public sealed class ProvisioningOperationProcessor(
                         utcNow: afterStageUtc,
                         forceManualIntervention: true,
                         outcomeWhenReleased: ProvisioningCycleOutcome.AdapterNotConfigured,
+                        lastStage: stage,
+                        cancellationToken: cancellationToken);
+
+                case ProvisioningStageOutcomeKind.BackupEvidenceRequired:
+                    return await ReleaseRetryableFailureAsync(
+                        current,
+                        markStageVerificationRequired: null,
+                        errorCode: stageResult.ErrorCode ?? "CLINICAL_KEY_BACKUP_REQUIRED",
+                        errorSummary: stageResult.ErrorSummary
+                            ?? "Accredited Clinical encryption key backup evidence is required before invoking Clinical.",
+                        utcNow: afterStageUtc,
+                        forceManualIntervention: true,
+                        outcomeWhenReleased: ProvisioningCycleOutcome.AwaitingClinicalKeyBackup,
                         lastStage: stage,
                         cancellationToken: cancellationToken);
 

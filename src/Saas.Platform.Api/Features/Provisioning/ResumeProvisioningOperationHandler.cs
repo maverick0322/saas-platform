@@ -9,7 +9,8 @@ public sealed class ResumeProvisioningOperationHandler(
     IProvisioningStageExecutor stageExecutor,
     TimeProvider timeProvider,
     ProvisioningWorkerOptions options,
-    ILogger<ResumeProvisioningOperationHandler> logger)
+    ILogger<ResumeProvisioningOperationHandler> logger,
+    ClinicalKeyBackupEvidenceValidator? clinicalKeyBackupEvidenceValidator = null)
 {
     public async Task<ResumeProvisioningOperationResult> HandleAsync(
         Guid operationId,
@@ -31,7 +32,11 @@ public sealed class ResumeProvisioningOperationHandler(
             options.MaxTotalAttempts,
             stageExecutor.SupportsStage,
             cancellationToken,
-            options.RealActivationEnabled);
+            options.RealActivationEnabled,
+            clinicalKeyBackupEvidenceValidator is null
+                ? null
+                : (tenantId, opId, keyVersion, fingerprint) =>
+                    clinicalKeyBackupEvidenceValidator.Validate(tenantId, opId, keyVersion, fingerprint));
 
         if (result.Resumed)
         {

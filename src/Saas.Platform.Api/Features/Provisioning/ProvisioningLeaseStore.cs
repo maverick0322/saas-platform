@@ -93,7 +93,8 @@ public enum ResumeProvisioningOperationOutcome
     ActiveLease = 5,
     AttemptBudgetExhausted = 6,
     NextStageAdapterNotConfigured = 7,
-    ActivationPrerequisitesUnmet = 8
+    ActivationPrerequisitesUnmet = 8,
+    ClinicalKeyBackupEvidenceRequired = 9
 }
 
 public sealed record ResumeProvisioningOperationResult(
@@ -1371,7 +1372,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         int maxTotalAttempts,
         Func<ProvisioningStage, bool> isStageSupported,
         CancellationToken cancellationToken,
-        bool realActivationEnabled = false)
+        bool realActivationEnabled = false,
+        Func<Guid, Guid, uint, byte[], ClinicalKeyBackupEvidenceResult>? validateClinicalKeyBackupEvidence = null)
     {
         if (operationId == Guid.Empty)
         {
@@ -1405,7 +1407,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
             nowUtc,
             maxTotalAttempts,
             isStageSupported,
-            realActivationEnabled);
+            realActivationEnabled,
+            validateClinicalKeyBackupEvidence);
 
         if (rejection is not null)
         {
@@ -1532,7 +1535,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         DateTimeOffset nowUtc,
         int maxTotalAttempts,
         Func<ProvisioningStage, bool> isStageSupported,
-        bool realActivationEnabled)
+        bool realActivationEnabled,
+        Func<Guid, Guid, uint, byte[], ClinicalKeyBackupEvidenceResult>? validateClinicalKeyBackupEvidence)
     {
         if (!string.Equals(row.OperationalState, TenantOperationalStateExtensions.PendienteAdminCode, StringComparison.Ordinal))
         {
@@ -1596,6 +1600,16 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
 
         if (row.NextStage is { } nextStage)
         {
+            if (nextStage == ProvisioningStage.ClinicalPreparation
+                && string.Equals(row.LastErrorCode, "CLINICAL_KEY_BACKUP_REQUIRED", StringComparison.Ordinal))
+            {
+                return EvaluateClinicalBackupResumptionEligibility(
+                    operationId,
+                    row,
+                    isStageSupported,
+                    validateClinicalKeyBackupEvidence);
+            }
+
             if (!string.Equals(row.LastErrorCode, "ADAPTER_NOT_CONFIGURED", StringComparison.Ordinal))
             {
                 return new ResumeProvisioningOperationResult(
@@ -1674,6 +1688,64 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         }
 
         return null;
+    }
+
+    private static ResumeProvisioningOperationResult? EvaluateClinicalBackupResumptionEligibility(
+        Guid operationId,
+        LockedResumptionRow row,
+        Func<ProvisioningStage, bool> isStageSupported,
+        Func<Guid, Guid, uint, byte[], ClinicalKeyBackupEvidenceResult>? validateClinicalKeyBackupEvidence)
+    {
+        if (!isStageSupported(ProvisioningStage.ClinicalPreparation))
+        {
+            return new ResumeProvisioningOperationResult(
+                ResumeProvisioningOperationOutcome.NextStageAdapterNotConfigured,
+                operationId,
+                row.TenantId,
+                ProvisioningStage.ClinicalPreparation,
+                row.AttemptCount,
+                $"Next pending stage '{ProvisioningStage.ClinicalPreparation.ToCode()}' is not enabled in current worker configuration.");
+        }
+
+        if (row.ClinicalEncryptionKeyVersion is null
+            || row.ClinicalEncryptionKeyVersion.Value < TenantProvisioningOperation.InitialClinicalEncryptionKeyVersion
+            || row.ClinicalEncryptionKeyFingerprint is not { Length: TenantProvisioningOperation.ClinicalEncryptionKeyFingerprintLength })
+        {
+            return new ResumeProvisioningOperationResult(
+                ResumeProvisioningOperationOutcome.ClinicalKeyBackupEvidenceRequired,
+                operationId,
+                row.TenantId,
+                ProvisioningStage.ClinicalPreparation,
+                row.AttemptCount,
+                "Durable Clinical encryption key version and 32-byte fingerprint must be present before verifying backup evidence.");
+        }
+
+        if (validateClinicalKeyBackupEvidence is null)
+        {
+            return new ResumeProvisioningOperationResult(
+                ResumeProvisioningOperationOutcome.ClinicalKeyBackupEvidenceRequired,
+                operationId,
+                row.TenantId,
+                ProvisioningStage.ClinicalPreparation,
+                row.AttemptCount,
+                "Clinical encryption key backup evidence validator is unavailable.");
+        }
+
+        var validation = validateClinicalKeyBackupEvidence(
+            row.TenantId,
+            operationId,
+            row.ClinicalEncryptionKeyVersion.Value,
+            row.ClinicalEncryptionKeyFingerprint);
+
+        return validation.IsValid
+            ? null
+            : new ResumeProvisioningOperationResult(
+                ResumeProvisioningOperationOutcome.ClinicalKeyBackupEvidenceRequired,
+                operationId,
+                row.TenantId,
+                ProvisioningStage.ClinicalPreparation,
+                row.AttemptCount,
+                validation.SafeSummary);
     }
 
     private sealed record LockedResumptionRow(

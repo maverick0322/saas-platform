@@ -11,6 +11,7 @@ namespace Saas.Platform.Api.Features.Provisioning;
 /// </summary>
 internal sealed class ClinicalPreparationStageHandler(
     ClinicalEncryptionKeyProvisioner keyProvisioner,
+    ClinicalKeyBackupEvidenceValidator backupEvidenceValidator,
     IClinicalProvisioningGrpcClient grpcClient,
     ClinicalPreparationOptions options,
     ILogger<ClinicalPreparationStageHandler> logger)
@@ -34,6 +35,31 @@ internal sealed class ClinicalPreparationStageHandler(
         if (keyResult.Outcome != ClinicalKeyProvisioningOutcome.Ready)
         {
             return MapKeyFailure(keyResult, cancellationToken);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Barrera obligatoria H-04: exigir comprobante administrativo acreditado del respaldo AES
+        // antes de construir o enviar EnsureClinicalTenantReadyAsync.
+        var backupResult = backupEvidenceValidator.Validate(
+            context.TenantId,
+            context.OperationId,
+            keyResult.KeyVersion,
+            keyResult.KeyFingerprint!);
+
+        if (!backupResult.IsValid)
+        {
+            logger.LogWarning(
+                "ClinicalPreparation blocked pending accredited AES key backup evidence for tenant {TenantId} operation {OperationId} (KeyVersion={KeyVersion}, Reason={ReasonCode}).",
+                context.TenantId,
+                context.OperationId,
+                keyResult.KeyVersion,
+                backupResult.ReasonCode);
+
+            return new ProvisioningStageResult(
+                ProvisioningStageOutcomeKind.BackupEvidenceRequired,
+                ErrorCode: "CLINICAL_KEY_BACKUP_REQUIRED",
+                ErrorSummary: backupResult.SafeSummary);
         }
 
         var expectedTenantId = context.TenantId.ToString("D");

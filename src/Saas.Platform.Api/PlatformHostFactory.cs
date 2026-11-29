@@ -247,6 +247,7 @@ public static class PlatformHostFactory
                 builder.Services.AddSingleton<IServiceDatabaseSqlVerifier, NpgsqlServiceDatabaseSqlVerifier>();
                 builder.Services.AddSingleton<CloudNativePgServiceDatabasesStageHandler>();
                 builder.Services.AddSingleton<ClinicalEncryptionKeyProvisioner>();
+                builder.Services.AddSingleton<ClinicalKeyBackupEvidenceValidator>();
                 builder.Services.AddSingleton<IClinicalProvisioningGrpcClient, GrpcClinicalProvisioningClient>();
                 builder.Services.AddSingleton<ClinicalPreparationStageHandler>();
                 builder.Services.AddSingleton<IIdentityProvisioningGrpcClient, GrpcIdentityProvisioningClient>();

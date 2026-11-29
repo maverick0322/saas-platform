@@ -1,4 +1,5 @@
 using System.Text;
+using Saas.Platform.Api.Domain;
 
 namespace Saas.Platform.Api.Features.Provisioning;
 
@@ -22,6 +23,8 @@ public sealed class ClinicalPreparationOptions
     public int DeadlineSeconds { get; set; } = 60;
 
     public int KeyDistributionMaxConcurrencyRetries { get; set; } = 5;
+
+    public string BackupEvidenceDirectory { get; set; } = string.Empty;
 
     public ServiceDistributionSecretOptions EncryptionKeySecret { get; set; } = new();
 
@@ -69,8 +72,26 @@ public sealed class ClinicalPreparationOptions
                 "ClinicalPreparation:ServerCaCertificatePath must not contain parent directory traversal segments.");
         }
 
+        ValidateBackupEvidenceDirectory();
+
         EncryptionKeySecret ??= new ServiceDistributionSecretOptions();
         ValidateEncryptionKeySecret(cnpgOptions);
+    }
+
+    private void ValidateBackupEvidenceDirectory()
+    {
+        if (string.IsNullOrWhiteSpace(BackupEvidenceDirectory))
+        {
+            throw new InvalidOperationException(
+                "ClinicalPreparation:BackupEvidenceDirectory must be configured when ClinicalPreparation is enabled.");
+        }
+
+        if (BackupEvidenceDirectory.Contains("..", StringComparison.Ordinal)
+            || AdministrativeValidation.ContainsControlCharacters(BackupEvidenceDirectory))
+        {
+            throw new InvalidOperationException(
+                "ClinicalPreparation:BackupEvidenceDirectory contains invalid path traversal or control characters.");
+        }
     }
 
     private void ValidateEncryptionKeySecret(CloudNativePgOptions cnpgOptions)

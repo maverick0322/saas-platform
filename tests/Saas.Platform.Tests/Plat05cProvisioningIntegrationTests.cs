@@ -182,24 +182,53 @@ public sealed class Plat05cProvisioningIntegrationTests(PostgreSqlFixture fixtur
                 ClinicalDistributionSecret = new ServiceDistributionSecretOptions { Namespace = "saas-vital", Name = "cl-conn" }
             }
         };
-        var clinicalOptions = new ClinicalPreparationOptions
+        var backupDirPath = Path.Combine(Path.GetTempPath(), $"plat05c-h04-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(backupDirPath);
+        try
         {
-            Enabled = true,
-            GrpcAddress = "https://clinical-api.internal:8093",
-            InternalServiceKey = "SyntheticClinicalInternalKey2026!",
-            DeadlineSeconds = 60,
-            EncryptionKeySecret = new ServiceDistributionSecretOptions { Namespace = "saas-vital", Name = "clinical-keys" }
-        };
-        var identityOptions = new IdentityPreparationOptions
-        {
-            Enabled = true,
-            GrpcAddress = "https://identity-api.internal:8082",
-            InternalServiceKey = "SyntheticIdentityInternalKey2026!",
-            DeadlineSeconds = 5
-        };
+            var clinicalOptions = new ClinicalPreparationOptions
+            {
+                Enabled = true,
+                GrpcAddress = "https://clinical-api.internal:8093",
+                InternalServiceKey = "SyntheticClinicalInternalKey2026!",
+                DeadlineSeconds = 60,
+                BackupEvidenceDirectory = backupDirPath,
+                EncryptionKeySecret = new ServiceDistributionSecretOptions { Namespace = "saas-vital", Name = "clinical-keys" }
+            };
+            var identityOptions = new IdentityPreparationOptions
+            {
+                Enabled = true,
+                GrpcAddress = "https://identity-api.internal:8082",
+                InternalServiceKey = "SyntheticIdentityInternalKey2026!",
+                DeadlineSeconds = 5
+            };
 
-        var k8sSecretClient = new InMemoryClinicalKeySecretClient(clinicalOptions);
-        var keyProvisioner = new ClinicalEncryptionKeyProvisioner(k8sSecretClient, NullLogger<ClinicalEncryptionKeyProvisioner>.Instance);
+            var k8sSecretClient = new InMemoryClinicalKeySecretClient(clinicalOptions)
+            {
+                OnEntryReplaced = (entryKey, base64Key) =>
+                {
+                    if (entryKey == ClinicalEncryptionKeyFingerprint.BuildSecretEntryKey(tenantId, 1u)
+                        && ClinicalEncryptionKeyFingerprint.TryDecodeCanonicalBase64Key(base64Key, out var rawKey))
+                    {
+                        var fp = ClinicalEncryptionKeyFingerprint.Compute(tenantId, 1u, rawKey);
+                        var filePath = Path.Combine(backupDirPath, ClinicalKeyBackupEvidenceValidator.BuildEvidenceFileName(tenantId, 1u));
+                        var json = System.Text.Json.JsonSerializer.Serialize(new
+                        {
+                            schemaVersion = 1,
+                            tenantId = tenantId.ToString("D"),
+                            operationId = opId.ToString("D"),
+                            keyVersion = 1u,
+                            keyFingerprint = Convert.ToHexStringLower(fp),
+                            backupId = $"bkp-plat05c-{tenantId:N}",
+                            encryptedArtifactSha256 = new string('b', 64),
+                            restorationVerifiedAtUtc = "2026-11-29T12:00:00Z"
+                        });
+                        File.WriteAllText(filePath, json);
+                    }
+                }
+            };
+            var keyProvisioner = new ClinicalEncryptionKeyProvisioner(k8sSecretClient, NullLogger<ClinicalEncryptionKeyProvisioner>.Instance);
+            var backupValidator = new ClinicalKeyBackupEvidenceValidator(clinicalOptions);
 
         var clinicalCalls = 0;
         var clinicalClient = new ScriptedClinicalGrpcClient(req =>
@@ -243,7 +272,7 @@ public sealed class Plat05cProvisioningIntegrationTests(PostgreSqlFixture fixtur
             });
         });
 
-        var clinicalHandler = new ClinicalPreparationStageHandler(keyProvisioner, clinicalClient, clinicalOptions, NullLogger<ClinicalPreparationStageHandler>.Instance);
+        var clinicalHandler = new ClinicalPreparationStageHandler(keyProvisioner, backupValidator, clinicalClient, clinicalOptions, NullLogger<ClinicalPreparationStageHandler>.Instance);
         var identityHandler = new IdentityPreparationStageHandler(identityClient, NullLogger<IdentityPreparationStageHandler>.Instance);
         var executor = new CloudNativePgProvisioningStageExecutor(
             new UnusedClusterClient(),
@@ -348,6 +377,14 @@ public sealed class Plat05cProvisioningIntegrationTests(PostgreSqlFixture fixtur
             NullLogger<ResumeProvisioningOperationHandler>.Instance).HandleAsync(opId, ct);
         Assert.False(secondResume.Resumed);
         Assert.Equal(ResumeProvisioningOperationOutcome.AlreadyResumedOrNoPendingStage, secondResume.Outcome);
+        }
+        finally
+        {
+            if (Directory.Exists(backupDirPath))
+            {
+                Directory.Delete(backupDirPath, recursive: true);
+            }
+        }
     }
 
     [Fact]
@@ -389,6 +426,7 @@ public sealed class Plat05cProvisioningIntegrationTests(PostgreSqlFixture fixtur
         var keyProvisioner = new ClinicalEncryptionKeyProvisioner(k8sClient, NullLogger<ClinicalEncryptionKeyProvisioner>.Instance);
         var clinicalHandler = new ClinicalPreparationStageHandler(
             keyProvisioner,
+            new ClinicalKeyBackupEvidenceValidator(clinicalOptions),
             new ScriptedClinicalGrpcClient(_ => throw new InvalidOperationException("gRPC must not be called when Secret write fails.")),
             clinicalOptions,
             NullLogger<ClinicalPreparationStageHandler>.Instance);
@@ -521,6 +559,7 @@ public sealed class Plat05cProvisioningIntegrationTests(PostgreSqlFixture fixtur
         public Dictionary<string, string> Data { get; } = new(StringComparer.Ordinal);
         public int ReplaceCalls { get; private set; }
         public bool ThrowOnReplace { get; set; }
+        public Action<string, string>? OnEntryReplaced { get; set; }
 
         public Task<KubernetesResourceCallResult<KubernetesSecretSnapshot>> GetSecretAsync(string @namespace, string name, CancellationToken cancellationToken)
         {
@@ -563,6 +602,7 @@ public sealed class Plat05cProvisioningIntegrationTests(PostgreSqlFixture fixtur
             foreach (var entry in updatedData)
             {
                 Data[entry.Key] = entry.Value;
+                OnEntryReplaced?.Invoke(entry.Key, entry.Value);
             }
 
             return Task.FromResult(new KubernetesResourceCallResult<KubernetesSecretSnapshot>(
