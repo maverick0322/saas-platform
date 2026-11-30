@@ -27,7 +27,7 @@ namespace Saas.Platform.Tests;
 public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
     : IClassFixture<PostgreSqlFixture>
 {
-    private const string SyntheticTestServiceKey = "SyntheticPlat03ATestServiceKey!2026";
+    private static readonly string SyntheticTestServiceKey = InternalGrpcTestPkiBundle.GenerateCredential();
 
     private static readonly DateTimeOffset FixedUtc = new(2026, 11, 24, 18, 30, 15, TimeSpan.Zero);
 
@@ -304,6 +304,7 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
     {
         var (httpPort, grpcPort) = AllocateTwoDistinctPorts();
 
+        using var pki = InternalGrpcTestPkiBundle.Create();
         var ex = Assert.Throws<InvalidOperationException>(() =>
             PlatformHostFactory.CreateApiApplication(
                 [
@@ -311,6 +312,8 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
                     $"--Ports:Http={httpPort}",
                     "--InternalGrpc:Enabled=true",
                     $"--InternalGrpc:Port={grpcPort}",
+                    $"--InternalGrpc:ServerCertificatePath={pki.ServerCertificatePath}",
+                    $"--InternalGrpc:ServerPrivateKeyPath={pki.ServerPrivateKeyPath}",
                     "--InternalGrpc:InternalServiceKey="
                 ]));
 
@@ -471,6 +474,7 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
         CancellationToken ct)
     {
         var (httpPort, grpcPort) = AllocateTwoDistinctPorts();
+        var pki = InternalGrpcTestPkiBundle.Create();
 
         var app = PlatformHostFactory.CreateApiApplication(
             [
@@ -478,7 +482,9 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
                 $"--Ports:Http={httpPort}",
                 "--InternalGrpc:Enabled=true",
                 $"--InternalGrpc:Port={grpcPort}",
-                $"--InternalGrpc:InternalServiceKey={SyntheticTestServiceKey}"
+                $"--InternalGrpc:ServerCertificatePath={pki.ServerCertificatePath}",
+                $"--InternalGrpc:ServerPrivateKeyPath={pki.ServerPrivateKeyPath}",
+                $"--InternalGrpc:Consumers:Identity:ServiceKey={SyntheticTestServiceKey}"
             ],
             builder =>
             {
@@ -486,8 +492,8 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
             });
 
         await app.StartAsync(ct);
-        var channel = GrpcChannel.ForAddress($"http://127.0.0.1:{grpcPort}");
-        return new RunningGrpcApiHost(app, channel, httpPort, grpcPort);
+        var channel = pki.CreateTrustedChannel(grpcPort);
+        return new RunningGrpcApiHost(app, channel, httpPort, grpcPort, pki);
     }
 
     private static (int HttpPort, int GrpcPort) AllocateTwoDistinctPorts()
@@ -507,7 +513,8 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
         WebApplication app,
         GrpcChannel channel,
         int httpPort,
-        int grpcPort) : IAsyncDisposable
+        int grpcPort,
+        InternalGrpcTestPkiBundle pki) : IAsyncDisposable
     {
         private readonly CallInvoker _callInvoker = channel.CreateCallInvoker();
 
@@ -539,6 +546,7 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
             channel.Dispose();
             await app.StopAsync();
             await app.DisposeAsync();
+            pki.Dispose();
         }
     }
 }

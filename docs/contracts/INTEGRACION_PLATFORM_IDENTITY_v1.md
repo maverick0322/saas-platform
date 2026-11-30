@@ -32,7 +32,7 @@ Documento de entrega para el desarrollador y agente de `saas-platform`. Este rep
    - Desarrollo local en host Windows: `http://localhost:5082`
 3. **Autenticación servicio-a-servicio:**
    - Enviar cabecera de metadata gRPC: `x-internal-service-key`.
-   - Secreto por defecto en entorno local Docker: `VitalInternalGrpcDevKey2026!` (inyectable por configuración/env var, nunca hardcodeado para producción).
+   - Secreto exclusivo e independiente por relación direccional (inyectado por configuración/Secrets, nunca publicado ni reutilizado entre consumidores).
 4. **Timeout y reintentos (`CU-11 A3`) y condición de activación (`ADR-0002` / `ADR-0003`):**
    - Deadline recomendado por llamada: **5 segundos** (`DateTime.UtcNow.AddSeconds(5)`).
    - Al registrar una clínica (`POST /v1/tenants`), Platform debe:
@@ -55,18 +55,22 @@ Documento de entrega para el desarrollador y agente de `saas-platform`. Este rep
 
 ---
 
-### B. Servidor gRPC que expondrá `saas-platform` (`GetTenantAccessState`)
+### B. Servidor gRPC que expone `saas-platform` (`GetTenantAccessState`, actualizado por PLAT-INT-01)
 
-Cuando `saas-platform` arranque su servicio real en `APP-00`, deberá exponer el servicio Protobuf `TenantAccessService`:
+`saas-platform` expone el servicio Protobuf `TenantAccessService` con **TLS obligatorio** y **autenticación segregada por consumidor**:
 
-1. **Puerto HTTP/2 (`h2c`) sugerido:**
-   - Contenedor: `8092` (host `5092`). En `saas-identity`, se configura con:
+1. **Transporte TLS obligatorio en puerto `8092` (sin fallback a `h2c`):**
+   - Dirección HTTPS interna: `https://<host-platform>:8092` (puerto por defecto `8092`).
+   - El certificado de servidor debe contar con EKU `Server Authentication` (`1.3.6.1.5.5.7.3.1`), vigencia activa y SAN DNS/IP coincidente con la dirección consultada; el cliente debe validar la cadena contra la CA pública montada externamente (`Platform__ServerCaCertificatePath`), sin desactivar la validación del certificado ni hacer fallback a `http://`/`h2c`.
+   - Configuración verificada del cliente en `saas-identity` (`PlatformOptions`):
      - `Platform__Mode=Grpc`
-     - `Platform__GrpcAddress=http://platform-api:8092` (o `http://host.docker.internal:5092`)
-     - `Platform__InternalServiceKey=<secreto compartido>`
+     - `Platform__GrpcAddress=https://<host-platform>:8092`
+     - `Platform__ServerCaCertificatePath=<ruta al archivo PEM de la CA pública>`
+     - `Platform__InternalServiceKey=<credencial exclusiva de Identity (43 chars base64url de 32 bytes aleatorios)>`
      - `Platform__TimeoutSeconds=3`
-2. **Seguridad y validación:**
-   - Validar el header metadata `x-internal-service-key` y rechazar con `StatusCode.Unauthenticated` si no coincide.
+2. **Seguridad y validación (`x-internal-service-key`):**
+   - Platform configura `InternalGrpc:Consumers:Identity:ServiceKey` con una credencial independiente de la de Clinical, compara mediante huellas SHA-256 y `CryptographicOperations.FixedTimeEquals` (sin retorno anticipado) antes de acceder a persistencia y rechaza encabezados ausentes, vacíos, duplicados o inválidos con `StatusCode.Unauthenticated`.
+   - `InternalGrpc:InternalServiceKey` (credencial global anterior) ya no está soportada ni existe como fallback.
 3. **Semántica de resolución (`GetTenantAccessStateRequest`) — evolución comercial PLAT-07:**
    - Resolver `LookupCase.TenantId` (UUID de clínica) y `LookupCase.Slug` (slug en minúsculas).
    - Si no existe registro para ese `tenant_id` o `slug`, responder `StatusCode.NotFound`.
@@ -100,7 +104,7 @@ docker run --rm --network saas-identity_default fullstorydev/grpcurl:latest -pla
 ```powershell
 docker run --rm --network saas-identity_default fullstorydev/grpcurl:latest `
   -plaintext `
-  -H "x-internal-service-key: VitalInternalGrpcDevKey2026!" `
+  -H "x-internal-service-key: <IDENTITY_PROVISIONING_SERVICE_KEY>" `
   -d '{"tenant_id":"10000000-0000-0000-0000-000000000003","provisioning_request_id":"prov-aurora-001","clinic_slug":"clinica-aurora","clinic_name":"Unidad Clínica Aurora","admin_full_name":"Mtro. Ernesto Cárdenas","admin_email":"admin@aurora.vital.demo"}' `
   identity-api:8082 vital.platform_identity.v1.IdentityProvisioningService/ProvisionInitialClinicAdmin
 ```

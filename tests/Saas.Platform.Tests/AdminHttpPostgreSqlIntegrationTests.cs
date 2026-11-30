@@ -509,7 +509,8 @@ public sealed partial class AdminHttpPostgreSqlIntegrationTests(PostgreSqlFixtur
     {
         var ct = TestContext.Current.CancellationToken;
         var dbConn = await CreateIsolatedMigratedDbAsync("combined_regression", ct);
-        const string grpcKey = "SyntheticPlat04BCombinedGrpcKey!2026";
+        var grpcKey = InternalGrpcTestPkiBundle.GenerateCredential();
+        using var pki = InternalGrpcTestPkiBundle.Create();
         var subjectId = Guid.NewGuid();
         var jwt = _tokens.CreateSuperAdminToken(subjectId: subjectId);
 
@@ -531,7 +532,9 @@ public sealed partial class AdminHttpPostgreSqlIntegrationTests(PostgreSqlFixtur
                 $"--Ports:Http={httpPort}",
                 "--InternalGrpc:Enabled=true",
                 $"--InternalGrpc:Port={grpcPort}",
-                $"--InternalGrpc:InternalServiceKey={grpcKey}",
+                $"--InternalGrpc:ServerCertificatePath={pki.ServerCertificatePath}",
+                $"--InternalGrpc:ServerPrivateKeyPath={pki.ServerPrivateKeyPath}",
+                $"--InternalGrpc:Consumers:Identity:ServiceKey={grpcKey}",
                 "--AdminApi:Enabled=true",
                 $"--Jwt:PublicKeyPem={_tokens.PublicKeyPem}",
                 "--IdentityAuth:BaseAddress=http://identity.test.local"
@@ -562,7 +565,7 @@ public sealed partial class AdminHttpPostgreSqlIntegrationTests(PostgreSqlFixtur
                 ct);
             Assert.Equal(HttpStatusCode.Created, createdResp.StatusCode);
 
-            using var channel = GrpcChannel.ForAddress($"http://127.0.0.1:{grpcPort}");
+            using var channel = pki.CreateTrustedChannel(grpcPort);
             var invoker = channel.CreateCallInvoker();
             var grpcMethod = new Method<GetTenantAccessStateRequest, GetTenantAccessStateResponse>(
                 MethodType.Unary,

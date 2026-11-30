@@ -9,7 +9,7 @@ namespace Saas.Platform.Api.Features.Tenants.GetTenantAccessState;
 
 internal sealed class TenantAccessGrpcService(
     GetTenantAccessStateHandler handler,
-    InternalGrpcOptions options,
+    InternalGrpcConsumerAuthenticator authenticator,
     ILogger<TenantAccessGrpcService> logger)
     : TenantAccessService.TenantAccessServiceBase
 {
@@ -17,23 +17,8 @@ internal sealed class TenantAccessGrpcService(
         GetTenantAccessStateRequest request,
         ServerCallContext context)
     {
-        if (!options.HasValidServiceKey())
-        {
-            logger.LogError(
-                "Rejected gRPC GetTenantAccessState call (fail-closed) because InternalGrpc:InternalServiceKey is not configured securely.");
-            throw new RpcException(new Status(
-                StatusCode.Unauthenticated,
-                "Internal service authentication is not configured securely."));
-        }
-
-        if (!IsAuthenticated(context.RequestHeaders, options))
-        {
-            logger.LogWarning(
-                "Rejected unauthenticated gRPC GetTenantAccessState call.");
-            throw new RpcException(new Status(
-                StatusCode.Unauthenticated,
-                "Missing or invalid x-internal-service-key credential."));
-        }
+        // La autenticación del consumidor precede a cualquier validación de consulta o acceso a persistencia.
+        AuthenticateConsumerOrThrow(context.RequestHeaders);
 
         var query = ParseAndValidateQuery(request);
 
@@ -79,30 +64,46 @@ internal sealed class TenantAccessGrpcService(
         };
     }
 
-    private static bool IsAuthenticated(Metadata headers, InternalGrpcOptions options)
+    private void AuthenticateConsumerOrThrow(Metadata headers)
     {
-        string? presentedKey = null;
+        var consumerId = TryReadSingleCredential(headers, out var presentedCredential)
+            ? authenticator.Authenticate(presentedCredential)
+            : null;
+
+        if (consumerId is null)
+        {
+            logger.LogWarning("Rejected unauthenticated gRPC GetTenantAccessState call.");
+            throw new RpcException(new Status(
+                StatusCode.Unauthenticated,
+                "Missing or invalid x-internal-service-key credential."));
+        }
+
+        logger.LogDebug("Authenticated internal consumer {ConsumerId} for GetTenantAccessState.", consumerId);
+    }
+
+    private static bool TryReadSingleCredential(Metadata headers, out string? credential)
+    {
+        credential = null;
         var count = 0;
 
         foreach (var entry in headers)
         {
-            if (entry.IsBinary)
+            if (entry.IsBinary
+                || !string.Equals(entry.Key, InternalGrpcOptions.HeaderName, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            if (string.Equals(entry.Key, InternalGrpcOptions.HeaderName, StringComparison.OrdinalIgnoreCase))
+            credential = entry.Value;
+            count++;
+            if (count > 1)
             {
-                presentedKey = entry.Value;
-                count++;
-                if (count > 1)
-                {
-                    return false;
-                }
+                credential = null;
+                return false;
             }
         }
 
-        return count == 1 && options.MatchesServiceKey(presentedKey);
+        return count == 1;
     }
 
     private static GetTenantAccessStateQuery ParseAndValidateQuery(GetTenantAccessStateRequest request)

@@ -24,7 +24,7 @@ namespace Saas.Platform.Tests;
 public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fixture)
     : IClassFixture<PostgreSqlFixture>
 {
-    private const string SyntheticTestServiceKey = "plat05d-test-internal-service-key-0123456789";
+    private static readonly string SyntheticTestServiceKey = InternalGrpcTestPkiBundle.GenerateCredential();
 
     private static readonly Method<GetTenantAccessStateRequest, GetTenantAccessStateResponse> GetTenantAccessStateMethod =
         new(
@@ -970,13 +970,16 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
         CancellationToken ct)
     {
         var (httpPort, grpcPort) = AllocateTwoDistinctPorts();
+        var pki = InternalGrpcTestPkiBundle.Create();
         var app = PlatformHostFactory.CreateApiApplication(
             [
                 $"--ConnectionStrings:PlatformDatabase={dbConnectionString}",
                 $"--Ports:Http={httpPort}",
                 "--InternalGrpc:Enabled=true",
                 $"--InternalGrpc:Port={grpcPort}",
-                $"--InternalGrpc:InternalServiceKey={SyntheticTestServiceKey}"
+                $"--InternalGrpc:ServerCertificatePath={pki.ServerCertificatePath}",
+                $"--InternalGrpc:ServerPrivateKeyPath={pki.ServerPrivateKeyPath}",
+                $"--InternalGrpc:Consumers:Identity:ServiceKey={SyntheticTestServiceKey}"
             ],
             builder =>
             {
@@ -984,8 +987,8 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
             });
 
         await app.StartAsync(ct);
-        var channel = GrpcChannel.ForAddress($"http://127.0.0.1:{grpcPort}");
-        return new RunningGrpcApiHost(app, channel);
+        var channel = pki.CreateTrustedChannel(grpcPort);
+        return new RunningGrpcApiHost(app, channel, pki);
     }
 
     private static (int HttpPort, int GrpcPort) AllocateTwoDistinctPorts()
@@ -1001,7 +1004,7 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
         return (httpPort, grpcPort);
     }
 
-    private sealed class RunningGrpcApiHost(WebApplication app, GrpcChannel channel) : IAsyncDisposable
+    private sealed class RunningGrpcApiHost(WebApplication app, GrpcChannel channel, InternalGrpcTestPkiBundle pki) : IAsyncDisposable
     {
         private readonly CallInvoker _callInvoker = channel.CreateCallInvoker();
 
@@ -1021,6 +1024,7 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
             channel.Dispose();
             await app.StopAsync();
             await app.DisposeAsync();
+            pki.Dispose();
         }
     }
 

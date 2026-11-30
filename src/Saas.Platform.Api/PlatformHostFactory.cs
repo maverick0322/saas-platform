@@ -135,30 +135,27 @@ public static class PlatformHostFactory
             ConfigureAdminHttpSecurity(builder);
         }
 
-        var internalGrpcOptions = new InternalGrpcOptions();
-        builder.Configuration.GetSection(InternalGrpcOptions.SectionName).Bind(internalGrpcOptions);
-
-        if (internalGrpcOptions.Enabled)
-        {
-            var httpPort = builder.Configuration.GetValue("Ports:Http", InternalGrpcOptions.DefaultHttpPort);
-            internalGrpcOptions.ValidateWhenEnabled(httpPort);
-
-            builder.WebHost.ConfigureKestrel(kestrelOptions =>
-            {
-                kestrelOptions.ListenAnyIP(httpPort, listen => listen.Protocols = HttpProtocols.Http1);
-                kestrelOptions.ListenAnyIP(internalGrpcOptions.Port, listen => listen.Protocols = HttpProtocols.Http2);
-            });
-
-            builder.Services.AddSingleton(internalGrpcOptions);
-            builder.Services.AddScoped<GetTenantAccessStateHandler>();
-            builder.Services.AddGrpc();
-        }
+        var (internalGrpcOptions, internalGrpcCertificate) = ConfigureInternalGrpcServer(builder);
 
         builder.Services
             .AddHealthChecks()
             .AddCheck("self", () => HealthCheckResult.Healthy("Process is running."), tags: ["live", "ready"]);
 
-        var app = builder.Build();
+        WebApplication app;
+        try
+        {
+            app = builder.Build();
+        }
+        catch
+        {
+            internalGrpcCertificate?.Dispose();
+            throw;
+        }
+
+        if (internalGrpcCertificate is not null)
+        {
+            app.Lifetime.ApplicationStopped.Register(internalGrpcCertificate.Dispose);
+        }
 
         if (adminApiOptions.Enabled)
         {
@@ -296,6 +293,45 @@ public static class PlatformHostFactory
         configureServices?.Invoke(builder.Services);
 
         return builder.Build();
+    }
+
+    private static (InternalGrpcOptions Options, System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate)
+        ConfigureInternalGrpcServer(WebApplicationBuilder builder)
+    {
+        var internalGrpcOptions = InternalGrpcOptions.FromConfiguration(builder.Configuration);
+        if (!internalGrpcOptions.Enabled)
+        {
+            return (internalGrpcOptions, null);
+        }
+
+        var httpPort = builder.Configuration.GetValue("Ports:Http", InternalGrpcOptions.DefaultHttpPort);
+        internalGrpcOptions.ValidateWhenEnabled(httpPort);
+
+        var serverCertificate = InternalGrpcServerCertificateLoader.Load(internalGrpcOptions, TimeProvider.System);
+        try
+        {
+            builder.WebHost.ConfigureKestrel(kestrelOptions =>
+            {
+                kestrelOptions.ListenAnyIP(httpPort, listen => listen.Protocols = HttpProtocols.Http1);
+                kestrelOptions.ListenAnyIP(internalGrpcOptions.Port, listen =>
+                {
+                    listen.Protocols = HttpProtocols.Http2;
+                    listen.UseHttps(serverCertificate);
+                });
+            });
+
+            builder.Services.AddSingleton(internalGrpcOptions);
+            builder.Services.AddSingleton(InternalGrpcConsumerAuthenticator.Create(internalGrpcOptions));
+            builder.Services.AddScoped<GetTenantAccessStateHandler>();
+            builder.Services.AddGrpc();
+
+            return (internalGrpcOptions, serverCertificate);
+        }
+        catch
+        {
+            serverCertificate.Dispose();
+            throw;
+        }
     }
 
     private static void ConfigureAdminHttpSecurity(WebApplicationBuilder builder)

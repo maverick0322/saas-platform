@@ -140,12 +140,12 @@ Las rutas `POST /v1/tenants`, `GET /v1/tenants` y `GET /v1/tenants/{tenantId}` p
 - `IdentityAuth__BaseAddress` y `IdentityAuth__TimeoutSeconds` (`3` segundos por defecto) para la comprobación de cuenta activa global `SUPER_ADMIN` vía `GET /v1/auth/me` previa a `POST /v1/tenants` (`D-HTTP-01`).
 - Decisiones `D-HTTP-01` a `D-HTTP-06` de [`PLATFORM_ADMIN_HTTP_v1.md`](docs/contracts/PLATFORM_ADMIN_HTTP_v1.md) implementadas para Platform (sin extenderlas unilateralmente a otros microservicios).
 
-### Servidor gRPC interno Platform–Identity (`PLAT-03A`)
+### Servidor gRPC interno de acceso (`PLAT-03A` / `PLAT-INT-01`)
 
 Cuando `InternalGrpc:Enabled=true` (`InternalGrpc__Enabled=true`), el host API de Platform habilita Kestrel con separación explícita de protocolos:
-- **HTTP/1.1 (`Ports:Http`, por defecto `8080`):** endpoints técnicos `/health/live` y `/health/ready`.
-- **HTTP/2 `h2c` (`InternalGrpc:Port`, por defecto `8092`):** servicio Protobuf v1 `vital.platform_identity.v1.TenantAccessService/GetTenantAccessState`, sin modificar `platform_identity.proto`.
-- **Autenticación y fallo cerrado:** exige la metadata gRPC `x-internal-service-key` validada en tiempo constante (`CryptographicOperations.FixedTimeEquals`) frente a `InternalGrpc:InternalServiceKey` (mínimo 16 bytes UTF-8, suministrada exclusivamente por configuración segura o variables de entorno, nunca en código/Git). Si `InternalGrpc:Enabled=true` sin clave válida, el arranque falla explícitamente (`InvalidOperationException`).
+- **HTTP/1.1 (`Ports:Http`, por defecto `8080`):** endpoints técnicos `/health/live` y `/health/ready` (y API administrativa si `AdminApi:Enabled=true`).
+- **HTTPS/HTTP/2 (`InternalGrpc:Port`, por defecto `8092`, TLS obligatorio):** servicio Protobuf v1 `vital.platform_identity.v1.TenantAccessService/GetTenantAccessState`, sin modificar `platform_identity.proto` y sin fallback a `h2c`. Exige `InternalGrpc:ServerCertificatePath` y `InternalGrpc:ServerPrivateKeyPath` (PEM externos válidos con EKU `Server Authentication` y SAN).
+- **Autenticación segregada y fallo cerrado:** exige la metadata gRPC única `x-internal-service-key` validada mediante huellas SHA-256 y `CryptographicOperations.FixedTimeEquals` frente a credenciales independientes por consumidor autorizado (`InternalGrpc:Consumers:Identity:ServiceKey` e `InternalGrpc:Consumers:Clinical:ServiceKey`, 32 bytes aleatorios en base64url de 43 caracteres ASCII). `InternalGrpc:InternalServiceKey` queda retirado. Si `InternalGrpc:Enabled=true` sin TLS o consumidores válidos, el arranque falla explícitamente (`InvalidOperationException`).
 - **Cuota por clínica (`max_active_accounts`):** persistida explícitamente en `platform.tenants.max_active_accounts` (`>= 1`, sin inventar planes ni valores globales silenciosos). Los registros previos a PLAT-03A permanecen en `PENDIENTE_ADMIN` con `max_active_accounts = NULL`; ante cuota ausente o falla de PostgreSQL, el servidor responde con fallo controlado (`FailedPrecondition` / `Unavailable`) sin conceder acceso.
 - **Dependencias nuevas:** `Grpc.AspNetCore` (`2.71.0`) en `Saas.Platform.Api` (compilación servidor `.proto` v1) y `Grpc.Net.Client` (`2.71.0`) en `Saas.Platform.Tests`.
 
