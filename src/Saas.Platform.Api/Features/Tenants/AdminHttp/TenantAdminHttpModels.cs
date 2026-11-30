@@ -16,6 +16,10 @@ public sealed record CreateTenantHttpRequest(
     string? InitialAdminEmail,
     int? MaxActiveAccounts);
 
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record UpdateTenantQuotaHttpRequest(
+    int? MaxActiveAccounts);
+
 public sealed record ProvisioningStagesHttpResponse(
     string InfrastructureInstance,
     string ServiceDatabases,

@@ -2,6 +2,30 @@ using System.Text.RegularExpressions;
 
 namespace Saas.Platform.Api.Domain;
 
+public enum TenantQuotaUpdateStatus
+{
+    Updated = 0,
+    NoChange = 1,
+    ValidationFailed = 2,
+    ReductionNotSupported = 3
+}
+
+public enum TenantStateTransitionStatus
+{
+    Transitioned = 0,
+    AlreadyInTargetState = 1,
+    InvalidStateTransition = 2
+}
+
+public enum TenantReactivationStatus
+{
+    Reactivated = 0,
+    AlreadyActive = 1,
+    InvalidState = 2,
+    InvalidQuota = 3,
+    ProvisioningNotCompleted = 4
+}
+
 /// <summary>
 /// Registro administrativo de una clínica (tenant) en el catálogo global de Platform.
 /// Toda clínica recién registrada comienza en estado operativo <see cref="TenantOperationalState.PendienteAdmin"/>.
@@ -233,14 +257,6 @@ public sealed partial class Tenant
                 "Dedicated tenant PostgreSQL instance readiness must be confirmed before activation."));
         }
 
-        if (!IsValidInfrastructureReference(prerequisites.InfrastructureResourceRef))
-        {
-            failures.Add(new TenantValidationError(
-                nameof(TenantActivationPrerequisites.InfrastructureResourceRef),
-                "INVALID_INFRASTRUCTURE_REF",
-                "Valid confirmed InfrastructureResourceRef (namespace/cluster@uid) is required before activation."));
-        }
-
         if (!prerequisites.ServiceDatabasesPrepared)
         {
             failures.Add(new TenantValidationError(
@@ -257,24 +273,6 @@ public sealed partial class Tenant
                 "Clinical schema migrations and tenant readiness must be confirmed before activation."));
         }
 
-        if (!IsValidTechnicalReference(prerequisites.ClinicalMigrationVersion))
-        {
-            failures.Add(new TenantValidationError(
-                nameof(TenantActivationPrerequisites.ClinicalMigrationVersion),
-                "INVALID_CLINICAL_MIGRATION_VERSION",
-                "Confirmed ClinicalMigrationVersion is required before activation."));
-        }
-
-        if (!HasValidClinicalEncryptionKeyEvidence(
-                prerequisites.ClinicalEncryptionKeyVersion,
-                prerequisites.ClinicalEncryptionKeyFingerprint))
-        {
-            failures.Add(new TenantValidationError(
-                nameof(TenantActivationPrerequisites.ClinicalEncryptionKeyFingerprint),
-                "MISSING_CLINICAL_KEY_EVIDENCE",
-                "Confirmed ClinicalEncryptionKeyVersion (>= 1) and 32-byte ClinicalEncryptionKeyFingerprint are required before activation."));
-        }
-
         if (!prerequisites.IdentityInitialAdminReady)
         {
             failures.Add(new TenantValidationError(
@@ -283,12 +281,53 @@ public sealed partial class Tenant
                 "Identity initial clinic administrator provisioning must be confirmed before activation."));
         }
 
-        if (!IsValidNonEmptyUuid(prerequisites.InitialAdminAccountId))
+        ValidateDurableProvisioningEvidence(
+            prerequisites.InfrastructureResourceRef,
+            prerequisites.ClinicalMigrationVersion,
+            prerequisites.ClinicalEncryptionKeyVersion,
+            prerequisites.ClinicalEncryptionKeyFingerprint,
+            prerequisites.InitialAdminAccountId,
+            failures);
+    }
+
+    private static void ValidateDurableProvisioningEvidence(
+        string? infrastructureResourceRef,
+        string? clinicalMigrationVersion,
+        uint? clinicalEncryptionKeyVersion,
+        byte[]? clinicalEncryptionKeyFingerprint,
+        string? initialAdminAccountId,
+        List<TenantValidationError> failures)
+    {
+        if (!IsValidInfrastructureReference(infrastructureResourceRef))
+        {
+            failures.Add(new TenantValidationError(
+                nameof(TenantActivationPrerequisites.InfrastructureResourceRef),
+                "INVALID_INFRASTRUCTURE_REF",
+                "Valid confirmed InfrastructureResourceRef (namespace/cluster@uid) is required."));
+        }
+
+        if (!IsValidTechnicalReference(clinicalMigrationVersion))
+        {
+            failures.Add(new TenantValidationError(
+                nameof(TenantActivationPrerequisites.ClinicalMigrationVersion),
+                "INVALID_CLINICAL_MIGRATION_VERSION",
+                "Confirmed ClinicalMigrationVersion is required."));
+        }
+
+        if (!HasValidClinicalEncryptionKeyEvidence(clinicalEncryptionKeyVersion, clinicalEncryptionKeyFingerprint))
+        {
+            failures.Add(new TenantValidationError(
+                nameof(TenantActivationPrerequisites.ClinicalEncryptionKeyFingerprint),
+                "MISSING_CLINICAL_KEY_EVIDENCE",
+                "Confirmed ClinicalEncryptionKeyVersion (>= 1) and 32-byte ClinicalEncryptionKeyFingerprint are required."));
+        }
+
+        if (!IsValidNonEmptyUuid(initialAdminAccountId))
         {
             failures.Add(new TenantValidationError(
                 nameof(TenantActivationPrerequisites.InitialAdminAccountId),
                 "INVALID_INITIAL_ADMIN_ACCOUNT_ID",
-                "Confirmed non-empty UUID InitialAdminAccountId from Identity is required before activation."));
+                "Confirmed non-empty UUID InitialAdminAccountId from Identity is required."));
         }
     }
 
@@ -344,6 +383,240 @@ public sealed partial class Tenant
         Name = normalizedName;
         UpdatedAtUtc = updatedAtUtc.ToUniversalTime();
         ConcurrencyStamp = Guid.NewGuid();
+    }
+
+    public bool TryUpdateAdministrativeData(
+        bool hasName,
+        string? name,
+        bool hasContactEmail,
+        string? contactEmail,
+        DateTimeOffset updatedAtUtc,
+        out bool changed,
+        out IReadOnlyList<TenantValidationError> errors)
+    {
+        changed = false;
+        var validationErrors = new List<TenantValidationError>();
+
+        if (!hasName && !hasContactEmail)
+        {
+            validationErrors.Add(new TenantValidationError(
+                "body",
+                "required",
+                "At least one administrative field (name or contactEmail) must be provided."));
+            errors = validationErrors;
+            return false;
+        }
+
+        var effectiveName = Name;
+        if (hasName)
+        {
+            effectiveName = AdministrativeValidation.ValidatePersonOrEntityName(
+                name,
+                nameof(Name),
+                "Name",
+                NameMinLength,
+                NameMaxLength,
+                validationErrors);
+        }
+
+        var effectiveEmail = ContactEmail;
+        if (hasContactEmail)
+        {
+            effectiveEmail = AdministrativeValidation.ValidateEmail(
+                contactEmail,
+                nameof(ContactEmail),
+                "ContactEmail",
+                ContactEmailMaxLength,
+                validationErrors);
+        }
+
+        if (validationErrors.Count > 0)
+        {
+            errors = validationErrors;
+            return false;
+        }
+
+        if (string.Equals(effectiveName, Name, StringComparison.Ordinal)
+            && string.Equals(effectiveEmail, ContactEmail, StringComparison.Ordinal))
+        {
+            errors = [];
+            return true;
+        }
+
+        Name = effectiveName;
+        ContactEmail = effectiveEmail;
+        UpdatedAtUtc = updatedAtUtc.ToUniversalTime();
+        ConcurrencyStamp = Guid.NewGuid();
+        changed = true;
+        errors = [];
+        return true;
+    }
+
+    public bool TryUpdateQuota(
+        int? maxActiveAccounts,
+        DateTimeOffset updatedAtUtc,
+        out TenantQuotaUpdateStatus status,
+        out IReadOnlyList<TenantValidationError> errors)
+    {
+        var validationErrors = new List<TenantValidationError>();
+
+        if (maxActiveAccounts is null)
+        {
+            validationErrors.Add(new TenantValidationError(
+                nameof(MaxActiveAccounts),
+                "required",
+                "MaxActiveAccounts is required."));
+            status = TenantQuotaUpdateStatus.ValidationFailed;
+            errors = validationErrors;
+            return false;
+        }
+
+        if (maxActiveAccounts.Value < MinMaxActiveAccounts)
+        {
+            validationErrors.Add(new TenantValidationError(
+                nameof(MaxActiveAccounts),
+                "range",
+                $"MaxActiveAccounts must be at least {MinMaxActiveAccounts}."));
+            status = TenantQuotaUpdateStatus.ValidationFailed;
+            errors = validationErrors;
+            return false;
+        }
+
+        if (MaxActiveAccounts.HasValue && maxActiveAccounts.Value < MaxActiveAccounts.Value)
+        {
+            validationErrors.Add(new TenantValidationError(
+                nameof(MaxActiveAccounts),
+                "quota_reduction_not_supported",
+                "Reducing MaxActiveAccounts is not enabled until active account capacity coordination with Identity is ratified."));
+            status = TenantQuotaUpdateStatus.ReductionNotSupported;
+            errors = validationErrors;
+            return false;
+        }
+
+        if (MaxActiveAccounts == maxActiveAccounts.Value)
+        {
+            status = TenantQuotaUpdateStatus.NoChange;
+            errors = [];
+            return true;
+        }
+
+        MaxActiveAccounts = maxActiveAccounts.Value;
+        UpdatedAtUtc = updatedAtUtc.ToUniversalTime();
+        ConcurrencyStamp = Guid.NewGuid();
+        status = TenantQuotaUpdateStatus.Updated;
+        errors = [];
+        return true;
+    }
+
+    public bool TrySuspend(
+        DateTimeOffset updatedAtUtc,
+        out TenantStateTransitionStatus status)
+    {
+        if (OperationalState == TenantOperationalState.Suspendida)
+        {
+            status = TenantStateTransitionStatus.AlreadyInTargetState;
+            return true;
+        }
+
+        if (OperationalState != TenantOperationalState.Activa)
+        {
+            status = TenantStateTransitionStatus.InvalidStateTransition;
+            return false;
+        }
+
+        OperationalState = TenantOperationalState.Suspendida;
+        UpdatedAtUtc = updatedAtUtc.ToUniversalTime();
+        ConcurrencyStamp = Guid.NewGuid();
+        status = TenantStateTransitionStatus.Transitioned;
+        return true;
+    }
+
+    public bool TryReactivate(
+        TenantProvisioningOperation? initialProvisioningOperation,
+        DateTimeOffset updatedAtUtc,
+        out TenantReactivationStatus status,
+        out string? failureReason)
+    {
+        if (OperationalState == TenantOperationalState.Activa)
+        {
+            status = TenantReactivationStatus.AlreadyActive;
+            failureReason = null;
+            return true;
+        }
+
+        if (OperationalState != TenantOperationalState.Suspendida)
+        {
+            status = TenantReactivationStatus.InvalidState;
+            failureReason = $"Tenant in '{OperationalState.ToCode()}' state cannot be administratively reactivated; only suspended clinics can be reactivated.";
+            return false;
+        }
+
+        if (MaxActiveAccounts is null or < MinMaxActiveAccounts)
+        {
+            status = TenantReactivationStatus.InvalidQuota;
+            failureReason = $"A positive {nameof(MaxActiveAccounts)} quota (>= {MinMaxActiveAccounts}) is required before administrative reactivation.";
+            return false;
+        }
+
+        if (!HasCoherentCompletedInitialProvisioning(initialProvisioningOperation, out failureReason))
+        {
+            status = TenantReactivationStatus.ProvisioningNotCompleted;
+            return false;
+        }
+
+        // Punto de integracion futuro PLAT-07: verificar aqui vigencia comercial de suscripcion antes de transicionar a ACTIVA.
+        OperationalState = TenantOperationalState.Activa;
+        UpdatedAtUtc = updatedAtUtc.ToUniversalTime();
+        ConcurrencyStamp = Guid.NewGuid();
+        status = TenantReactivationStatus.Reactivated;
+        failureReason = null;
+        return true;
+    }
+
+    private bool HasCoherentCompletedInitialProvisioning(
+        TenantProvisioningOperation? operation,
+        out string? failureReason)
+    {
+        if (operation is null)
+        {
+            failureReason = "A completed initial provisioning operation is required before administrative reactivation.";
+            return false;
+        }
+
+        if (operation.TenantId != Id
+            || operation.Status != ProvisioningOperationStatus.Completed
+            || !operation.CompletedAtUtc.HasValue)
+        {
+            failureReason = "Initial provisioning operation must belong to the tenant and be coherently COMPLETED.";
+            return false;
+        }
+
+        var failures = new List<TenantValidationError>();
+        if (operation.InfrastructureStageState != ProvisioningStageState.Confirmed
+            || operation.ServiceDatabasesStageState != ProvisioningStageState.Confirmed
+            || operation.ClinicalStageState != ProvisioningStageState.Confirmed
+            || operation.IdentityStageState != ProvisioningStageState.Confirmed)
+        {
+            failureReason = "All four initial provisioning stages must remain CONFIRMED before administrative reactivation.";
+            return false;
+        }
+
+        ValidateDurableProvisioningEvidence(
+            operation.InfrastructureResourceRef,
+            operation.ClinicalMigrationVersion,
+            operation.ClinicalEncryptionKeyVersion,
+            operation.ClinicalEncryptionKeyFingerprint,
+            operation.InitialAdminAccountId,
+            failures);
+
+        if (failures.Count > 0)
+        {
+            failureReason = failures[0].Message;
+            return false;
+        }
+
+        failureReason = null;
+        return true;
     }
 
     public static string NormalizePublicId(string? value) =>

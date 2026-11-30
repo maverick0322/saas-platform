@@ -141,6 +141,56 @@ internal static class AdminProblemDetailsWriter
         return WriteJsonPayloadAsync(context, StatusCodes.Status409Conflict, payload);
     }
 
+    public static Task WriteStateConflictAsync(
+        HttpContext context,
+        string type,
+        string title,
+        string detail,
+        string code) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status409Conflict,
+            type,
+            title,
+            detail,
+            code);
+
+    public static Task WriteConcurrencyConflictAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status409Conflict,
+            "https://vital.internal/problems/concurrency-conflict",
+            "Concurrency conflict",
+            "The tenant record was modified concurrently; retrieve the latest representation and retry with the current X-Tenant-Version in X-Expected-Tenant-Version.",
+            "CONCURRENCY_CONFLICT");
+
+    public static Task WriteMissingTenantVersionAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status400BadRequest,
+            "https://vital.internal/problems/missing-tenant-version",
+            "Missing tenant version header",
+            "The X-Expected-Tenant-Version header is required with the current tenant version UUID.",
+            "MISSING_TENANT_VERSION");
+
+    public static Task WriteInvalidTenantVersionAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status400BadRequest,
+            "https://vital.internal/problems/invalid-tenant-version",
+            "Invalid tenant version header",
+            "The X-Expected-Tenant-Version header must be a single non-empty canonical UUID matching the tenant version token.",
+            "INVALID_TENANT_VERSION");
+
+    public static Task WriteQuotaReductionNotSupportedAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status422UnprocessableEntity,
+            "https://vital.internal/problems/quota-reduction-not-supported",
+            "Quota reduction not supported",
+            "Reducing MaxActiveAccounts is not supported until active account capacity coordination with Identity is ratified.",
+            "QUOTA_REDUCTION_NOT_SUPPORTED");
+
     private static Task WriteProblemAsync(
         HttpContext context,
         int statusCode,
