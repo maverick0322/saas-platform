@@ -200,6 +200,15 @@ internal static class AdminProblemDetailsWriter
             "No commercial plan was found for the specified identifier.",
             "PLAN_NOT_FOUND");
 
+    public static Task WriteInvalidPlanIdAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status400BadRequest,
+            "https://vital.internal/problems/invalid-plan-id",
+            "Invalid plan identifier",
+            "The planId path parameter must be a non-empty valid UUID.",
+            "INVALID_PLAN_ID");
+
     public static Task WritePlanCodeConflictAsync(HttpContext context, string code) =>
         WriteProblemAsync(
             context,

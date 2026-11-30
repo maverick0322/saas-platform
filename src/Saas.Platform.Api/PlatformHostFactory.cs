@@ -8,6 +8,7 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.IdentityModel.Tokens;
 using Saas.Platform.Api.Features.Bi;
 using Saas.Platform.Api.Features.Plans.CreatePlan;
+using Saas.Platform.Api.Features.Plans.GetPlanById;
 using Saas.Platform.Api.Features.Plans.ListPlans;
 using Saas.Platform.Api.Features.Provisioning;
 using Saas.Platform.Api.Features.Tenants.AdminHttp;
@@ -117,6 +118,7 @@ public static class PlatformHostFactory
         builder.Services.AddScoped<SuspendTenantHandler>();
         builder.Services.AddScoped<ReactivateTenantHandler>();
         builder.Services.AddScoped<CreatePlanHandler>();
+        builder.Services.AddScoped<GetPlanByIdHandler>();
         builder.Services.AddScoped<ListPlansHandler>();
         builder.Services.AddScoped<GetTenantSubscriptionHandler>();
         builder.Services.AddScoped<UpsertTenantSubscriptionHandler>();

@@ -555,7 +555,7 @@ paths:
           description: Plan comercial creado.
           headers:
             Location:
-              $ref: '#/components/headers/Location'
+              $ref: '#/components/headers/PlanLocation'
           content:
             application/json:
               schema:
@@ -588,6 +588,36 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/plans/{planId}:
+    get:
+      tags:
+        - Plans
+      summary: Consultar detalle de un plan comercial por identificador
+      description: Consulta de solo lectura (`AsNoTracking`) protegida con politica `SUPER_ADMIN`.
+      operationId: getPlanById
+      parameters:
+        - $ref: '#/components/parameters/PlanIdPath'
+      responses:
+        '200':
+          description: Detalle del plan comercial encontrado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlanResponse'
+        '400':
+          description: El parametro `planId` no es un UUID valido no vacio (`INVALID_PLAN_ID`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/PlanNotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/bi/aggregates/tenants-by-state:
     get:
       tags:
@@ -612,6 +642,13 @@ paths:
       tags:
         - BI
       summary: Agregado propietario de capacidad contratada por clinica y plan (CU-16)
+      description: |
+        Expone capacidad efectiva propietaria de Platform para composicion REST por BI (CU-16):
+        - `totalEffectiveMaxActiveAccounts` incluye las cuotas positivas de todos los tenants.
+        - `byPlan` incluye unicamente tenants con plan asignado.
+        - El consumidor (BI) debe utilizar el universo de tenants correspondiente al indicador de ocupacion comercial.
+        - Una cuota existente sin plan asignado no equivale a una suscripcion vigente.
+        - Un HTTP `503` del origen debe interpretarse como fuente no disponible y no como cero.
       operationId: getBiContractedCapacity
       responses:
         '200':
@@ -644,6 +681,12 @@ components:
       schema:
         type: string
         example: /v1/tenants/019abc12-3456-7000-8000-000000000101
+    PlanLocation:
+      description: Ruta relativa del recurso de plan comercial creado (`/v1/plans/{planId}`).
+      required: true
+      schema:
+        type: string
+        example: /v1/plans/019abc12-3456-7000-8000-000000000301
     TenantVersion:
       description: Token de version administrativa (UUID de `Tenant.ConcurrencyStamp`) devuelto en `X-Tenant-Version`.
       required: false
@@ -663,6 +706,14 @@ components:
       in: path
       required: true
       description: Identificador UUID de la clinica (no vacio).
+      schema:
+        type: string
+        format: uuid
+    PlanIdPath:
+      name: planId
+      in: path
+      required: true
+      description: Identificador UUID del plan comercial (no vacio).
       schema:
         type: string
         format: uuid
@@ -1487,6 +1538,12 @@ components:
                 traceId: 00-7e3f1a9b2c4d5e6f7a8b9c0d1e2f3a4b-9999999999999992-00
     PlanCodeConflict:
       description: Ya existe un plan comercial registrado con el mismo `code` normalizado (`PLAN_CODE_CONFLICT`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    PlanNotFound:
+      description: No existe un plan comercial registrado para el `planId` solicitado (`PLAN_NOT_FOUND`).
       content:
         application/problem+json:
           schema:

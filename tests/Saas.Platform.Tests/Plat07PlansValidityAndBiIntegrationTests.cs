@@ -401,6 +401,134 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
     }
 
     [Fact]
+    public async Task GetPlanById_FollowsLocationHeader_EnforcesAuthorizationAndHandlesMissingOrInvalidIds()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dbConn = await CreateMigratedDbAsync("plan_by_id", ct);
+        var subjectId = Guid.NewGuid();
+        var jwt = _tokens.CreateSuperAdminToken(subjectId: subjectId);
+        var clinicJwt = _tokens.CreateClinicUserToken("ADMIN_CLINICA", Guid.NewGuid());
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 10, 12, 0, 0, TimeSpan.Zero));
+
+        await using var host = await StartPlat07HostAsync(dbConn, CreateActiveSuperAdminStub(subjectId), clock, ct);
+
+        using var createResp = await SendJsonAsync(
+            host.HttpClient,
+            HttpMethod.Post,
+            "/v1/plans",
+            """{"code":"plan-location","name":"Plan Location Test","maxActiveAccounts":45}""",
+            jwt,
+            ct);
+        Assert.Equal(HttpStatusCode.Created, createResp.StatusCode);
+        var location = createResp.Headers.Location?.ToString();
+        Assert.False(string.IsNullOrWhiteSpace(location));
+        Assert.StartsWith("/v1/plans/", location, StringComparison.Ordinal);
+
+        using var createdDoc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct));
+        var createdId = createdDoc.RootElement.GetProperty("id").GetGuid();
+
+        // Consultar exactamente la ruta anunciada en Location
+        using var getByLocation = await SendGetAsync(host.HttpClient, location!, jwt, ct);
+        Assert.Equal(HttpStatusCode.OK, getByLocation.StatusCode);
+        using var loadedDoc = JsonDocument.Parse(await getByLocation.Content.ReadAsStringAsync(ct));
+        Assert.Equal(createdId, loadedDoc.RootElement.GetProperty("id").GetGuid());
+        Assert.Equal("plan-location", loadedDoc.RootElement.GetProperty("code").GetString());
+        Assert.Equal("Plan Location Test", loadedDoc.RootElement.GetProperty("name").GetString());
+        Assert.Equal(45, loadedDoc.RootElement.GetProperty("maxActiveAccounts").GetInt32());
+
+        // Plan inexistente -> 404 PLAN_NOT_FOUND
+        using var missingResp = await SendGetAsync(host.HttpClient, $"/v1/plans/{Guid.NewGuid():D}", jwt, ct);
+        Assert.Equal(HttpStatusCode.NotFound, missingResp.StatusCode);
+        using var missingDoc = JsonDocument.Parse(await missingResp.Content.ReadAsStringAsync(ct));
+        Assert.Equal("PLAN_NOT_FOUND", missingDoc.RootElement.GetProperty("code").GetString());
+
+        // UUID inválido -> 400 INVALID_PLAN_ID
+        using var invalidIdResp = await SendGetAsync(host.HttpClient, "/v1/plans/not-a-uuid", jwt, ct);
+        Assert.Equal(HttpStatusCode.BadRequest, invalidIdResp.StatusCode);
+        using var invalidIdDoc = JsonDocument.Parse(await invalidIdResp.Content.ReadAsStringAsync(ct));
+        Assert.Equal("INVALID_PLAN_ID", invalidIdDoc.RootElement.GetProperty("code").GetString());
+
+        // Actores no autorizados rechazados (401 anónimo, 403 rol clínico)
+        Assert.Equal(HttpStatusCode.Unauthorized, (await host.HttpClient.SendAsync(CreateHttpRequest(HttpMethod.Get, location!, null, null), ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await host.HttpClient.SendAsync(CreateHttpRequest(HttpMethod.Get, location!, null, clinicJwt), ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task UpsertTenantSubscription_WhenIdentityUnavailableOrInactive_FailsClosedAndPreservesPersistedState()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dbConn = await CreateMigratedDbAsync("sub_failclosed", ct);
+        var subjectId = Guid.NewGuid();
+        var jwt = _tokens.CreateSuperAdminToken(subjectId: subjectId);
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 10, 12, 0, 0, TimeSpan.Zero));
+        var active = await SeedTenantWithCompletedProvisioningAsync(dbConn, "clinica-sub-fc", clock, maxAccounts: 10, makeActive: true, ct);
+
+        var identityActive = true;
+        var throwIdentity = false;
+        var identityHandler = new StubIdentityHttpHandler(_ =>
+        {
+            if (throwIdentity)
+            {
+                throw new HttpRequestException("Simulated Identity outage.");
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":{{(identityActive ? "true" : "false")}},"role":"SUPER_ADMIN"}""",
+                    Encoding.UTF8,
+                    "application/json")
+            };
+        });
+
+        await using var host = await StartPlat07HostAsync(dbConn, identityHandler, clock, ct);
+
+        using var planResp = await SendJsonAsync(host.HttpClient, HttpMethod.Post, "/v1/plans", """{"code":"plan-fc","name":"Plan FailClosed","maxActiveAccounts":20}""", jwt, ct);
+        Assert.Equal(HttpStatusCode.Created, planResp.StatusCode);
+        var planId = JsonDocument.Parse(await planResp.Content.ReadAsStringAsync(ct)).RootElement.GetProperty("id").GetGuid();
+
+        using var initialSub = await SendGetAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/subscription", jwt, ct);
+        var versionBefore = GetTenantVersionHeader(initialSub);
+
+        await using var snapshotDb = fixture.CreateDbContext(dbConn);
+        var beforeTenant = await snapshotDb.Tenants.AsNoTracking().SingleAsync(t => t.Id == active.TenantId, ct);
+
+        // 1. Identity no disponible -> 503 ServiceUnavailable
+        throwIdentity = true;
+        using var outageResp = await SendJsonAsync(
+            host.HttpClient,
+            HttpMethod.Put,
+            $"/v1/tenants/{active.TenantId:D}/subscription",
+            $$"""{"planId":"{{planId:D}}","validFrom":"2026-12-01","validUntil":"2027-01-01"}""",
+            jwt,
+            ct,
+            expectedVersion: versionBefore);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, outageResp.StatusCode);
+
+        // 2. SuperAdmin no vigente (active=false) -> 403 Forbidden
+        throwIdentity = false;
+        identityActive = false;
+        using var inactiveActorResp = await SendJsonAsync(
+            host.HttpClient,
+            HttpMethod.Put,
+            $"/v1/tenants/{active.TenantId:D}/subscription",
+            $$"""{"planId":"{{planId:D}}","validFrom":"2026-12-01","validUntil":"2027-01-01"}""",
+            jwt,
+            ct,
+            expectedVersion: versionBefore);
+        Assert.Equal(HttpStatusCode.Forbidden, inactiveActorResp.StatusCode);
+
+        // 3. PlanId, ValidFrom, ValidUntil, UpdatedAtUtc y ConcurrencyStamp intactos en PostgreSQL
+        await using var verifyDb = fixture.CreateDbContext(dbConn);
+        var afterTenant = await verifyDb.Tenants.AsNoTracking().SingleAsync(t => t.Id == active.TenantId, ct);
+        Assert.Equal(beforeTenant.PlanId, afterTenant.PlanId);
+        Assert.Equal(beforeTenant.ValidFrom, afterTenant.ValidFrom);
+        Assert.Equal(beforeTenant.ValidUntil, afterTenant.ValidUntil);
+        Assert.Equal(beforeTenant.UpdatedAtUtc, afterTenant.UpdatedAtUtc);
+        Assert.Equal(beforeTenant.ConcurrencyStamp, afterTenant.ConcurrencyStamp);
+    }
+
+    [Fact]
     public async Task EfCoreMigrationFromPlat06ToPlat07_PreservesExistingTenantsAndEvidence_WithZeroPendingChanges()
     {
         var ct = TestContext.Current.CancellationToken;

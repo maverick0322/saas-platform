@@ -56,7 +56,8 @@
 | Reactivar clínica | `POST /v1/tenants/{tenantId}/reactivate` | Exige `X-Expected-Tenant-Version`, emite `X-Tenant-Version` | Exige aprovisionamiento `COMPLETED`, cuota y vigencia `VALID`. |
 | Consultar condiciones comerciales | `GET /v1/tenants/{tenantId}/subscription` | Emite `X-Tenant-Version` | Devuelve plan, cuota efectiva, fechas, estado comercial y `mayAuthenticate`. |
 | Asignar/renovar plan y vigencia | `PUT /v1/tenants/{tenantId}/subscription` | Exige `X-Expected-Tenant-Version`, emite `X-Tenant-Version` | Administrativo/simulado; sin cobros ni reactivación automática. |
-| Crear plan comercial | `POST /v1/plans` | — | Catálogo global (`409 PLAN_CODE_CONFLICT`). |
+| Crear plan comercial | `POST /v1/plans` | — | Catálogo global (`409 PLAN_CODE_CONFLICT`), devuelve `Location: /v1/plans/{planId}`. |
+| Consultar plan comercial | `GET /v1/plans/{planId}` | — | Solo lectura `AsNoTracking` (`400 INVALID_PLAN_ID`, `404 PLAN_NOT_FOUND`). |
 | Listar catálogo de planes | `GET /v1/plans` | — | Ordenado por nombre, código e id. |
 | Agregado BI: clínicas por estado | `GET /v1/bi/aggregates/tenants-by-state` | — | `kpiKey = platform.tenants_by_operational_state`. |
 | Agregado BI: capacidad contratada | `GET /v1/bi/aggregates/contracted-capacity` | — | `kpiKey = platform.contracted_capacity`. |
@@ -74,6 +75,11 @@
 - Los endpoints `GET /v1/bi/aggregates/tenants-by-state` y `GET /v1/bi/aggregates/contracted-capacity` devuelven el sobre `{ kpiKey, status, data, evaluatedAt }` (`evaluatedAt` en GMT-6) protegido con autorización `SUPER_ADMIN`.
 - **Clínicas por estado (`platform.tenants_by_operational_state`):** contabiliza `PENDIENTE_ADMIN`, `ACTIVA` y `SUSPENDIDA` según `TenantOperationalState` sin reclasificar clínicas `ACTIVA` vencidas como `SUSPENDIDA`.
 - **Capacidad contratada (`platform.contracted_capacity`):** expone totales, desglose `byPlan` y detalle por tenant con `effectiveMaxActiveAccounts`, `hasPlan`, `hasApplicableQuota`, `commercialValidityStatus` y `mayAuthenticate`.
+  - `TotalEffectiveMaxActiveAccounts` incluye las cuotas positivas de todos los tenants.
+  - `ByPlan` incluye únicamente tenants con plan asignado.
+  - El consumidor (BI) debe utilizar el universo de tenants correspondiente al indicador de ocupación comercial.
+  - Una cuota existente sin plan asignado no equivale a una suscripción vigente.
+  - Un HTTP `503` del origen debe interpretarse como fuente no disponible y **no** como cero.
 - Platform **no** consulta Identity ni atribuye `0` cuentas activas ante fallos de Identity; el microservicio BI es responsable de consultar las cuentas activas en Identity y calcular la ocupación final por tenant y plan.
 
 ---
@@ -97,7 +103,7 @@
 ## 6. Validaciones observadas y condiciones pendientes
 
 - **Build Release (.NET 10 SDK `mcr.microsoft.com/dotnet/sdk:10.0.402-noble`):** `0 Warning(s), 0 Error(s)`.
-- **Suite completa (`dotnet test Saas.Platform.sln --configuration Release --no-build --verbosity minimal -- xUnit.MaxParallelThreads=2`):** **`Passed! - Failed: 0, Passed: 287, Skipped: 0, Total: 287, Duration: 51 s`** (incluye pruebas de migración desde `PLAT-06` a `PLAT-07` sobre PostgreSQL 17 real con `HasPendingModelChanges() == false`).
+- **Suite completa (`dotnet test Saas.Platform.sln --configuration Release --no-build --verbosity minimal -- xUnit.ParallelizeTestCollections=false`):** **`Passed! - Failed: 0, Passed: 289, Skipped: 0, Total: 289, Duration: 1 m 35 s`** (incluye `GET /v1/plans/{planId}` vía `Location`, fallo cerrado `503`/`403` en `PUT /v1/tenants/{tenantId}/subscription` y pruebas de migración desde `PLAT-06` a `PLAT-07` sobre PostgreSQL 17 real con `HasPendingModelChanges() == false`).
 - **Docker build y health checks:** imagen construida satisfactoriamente y sondas `/health/live` y `/health/ready` en `200 OK` bajo opciones seguras por defecto.
 - **Condiciones de integración pendientes (`PASS_WITH_CONDITIONS`):**
   1. Coordinación con `saas-identity` para consumir `may_authenticate` actualizado y gestionar sesiones/JWT ante vencimientos o suspensiones.

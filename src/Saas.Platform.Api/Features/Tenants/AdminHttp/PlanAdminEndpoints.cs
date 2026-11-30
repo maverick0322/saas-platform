@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Saas.Platform.Api.Domain;
 using Saas.Platform.Api.Features.Plans.CreatePlan;
+using Saas.Platform.Api.Features.Plans.GetPlanById;
 using Saas.Platform.Api.Features.Plans.ListPlans;
 
 namespace Saas.Platform.Api.Features.Tenants.AdminHttp;
@@ -14,6 +15,7 @@ internal static class PlanAdminEndpoints
 
         group.MapPost(string.Empty, CreatePlanAsync);
         group.MapGet(string.Empty, ListPlansAsync);
+        group.MapGet("/{planId}", GetPlanByIdAsync);
 
         return endpoints;
     }
@@ -149,6 +151,48 @@ internal static class PlanAdminEndpoints
         httpContext.Response.StatusCode = StatusCodes.Status200OK;
         await httpContext.Response.WriteAsJsonAsync(
             responseBody,
+            AdminHttpJsonOptions.Default,
+            "application/json; charset=utf-8",
+            cancellationToken);
+    }
+
+    private static async Task GetPlanByIdAsync(
+        string planId,
+        HttpContext httpContext,
+        [FromServices] GetPlanByIdHandler handler,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(planId, out var parsedPlanId) || parsedPlanId == Guid.Empty)
+        {
+            await AdminProblemDetailsWriter.WriteInvalidPlanIdAsync(httpContext);
+            return;
+        }
+
+        PlanSummary? plan;
+        try
+        {
+            plan = await handler.HandleAsync(new GetPlanByIdQuery(parsedPlanId), cancellationToken);
+        }
+        catch (Exception ex) when (DatabaseExceptionClassifier.IsPostgreSqlUnavailable(ex))
+        {
+            loggerFactory.CreateLogger("PlanAdminEndpoints").LogWarning(
+                "PostgreSQL unavailable while querying commercial plan {PlanId} (TraceId={TraceId}).",
+                parsedPlanId,
+                AdminProblemDetailsWriter.ResolveTraceId(httpContext));
+            await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
+            return;
+        }
+
+        if (plan is null)
+        {
+            await AdminProblemDetailsWriter.WritePlanNotFoundAsync(httpContext);
+            return;
+        }
+
+        httpContext.Response.StatusCode = StatusCodes.Status200OK;
+        await httpContext.Response.WriteAsJsonAsync(
+            ToHttpResponse(plan),
             AdminHttpJsonOptions.Default,
             "application/json; charset=utf-8",
             cancellationToken);
