@@ -11,12 +11,15 @@ public sealed class PlatformDbContext(DbContextOptions<PlatformDbContext> option
 
     public DbSet<Tenant> Tenants => Set<Tenant>();
 
+    public DbSet<Plan> Plans => Set<Plan>();
+
     public DbSet<TenantProvisioningOperation> TenantProvisioningOperations => Set<TenantProvisioningOperation>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.HasDefaultSchema(SchemaName);
         modelBuilder.ApplyConfiguration(new TenantConfiguration());
+        modelBuilder.ApplyConfiguration(new PlanConfiguration());
         modelBuilder.ApplyConfiguration(new TenantProvisioningOperationConfiguration());
     }
 }

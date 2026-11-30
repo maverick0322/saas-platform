@@ -7,14 +7,12 @@ public sealed record TenantListItemSummary(
     string PublicId,
     string Name,
     TenantOperationalState OperationalState,
+    bool MayAuthenticate,
     int? MaxActiveAccounts,
     ProvisioningOperationStatus? ProvisioningStatus,
     bool ManualInterventionRequired,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc)
-{
-    public bool MayAuthenticate => OperationalState == TenantOperationalState.Activa;
-}
+    DateTimeOffset UpdatedAtUtc);
 
 public sealed record ListTenantsResult(
     IReadOnlyList<TenantListItemSummary> Items,

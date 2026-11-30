@@ -7,7 +7,9 @@ namespace Saas.Platform.Api.Features.Tenants.ListTenants;
 /// <summary>
 /// Consulta de solo lectura y paginación acotada para listar el catálogo administrativo global de clínicas.
 /// </summary>
-public sealed class ListTenantsHandler(PlatformDbContext dbContext)
+public sealed class ListTenantsHandler(
+    PlatformDbContext dbContext,
+    TimeProvider timeProvider)
 {
     public async Task<ListTenantsResult> HandleAsync(
         ListTenantsQuery query,
@@ -42,7 +44,8 @@ public sealed class ListTenantsHandler(PlatformDbContext dbContext)
             return new ListTenantsResult([], query.Page, query.PageSize, totalCount, totalPages);
         }
 
-        var items = await dbContext.Tenants
+        var utcNow = timeProvider.GetUtcNow();
+        var rows = await dbContext.Tenants
             .AsNoTracking()
             .GroupJoin(
                 dbContext.TenantProvisioningOperations.AsNoTracking(),
@@ -57,6 +60,9 @@ public sealed class ListTenantsHandler(PlatformDbContext dbContext)
                     joined.tenant.PublicId,
                     joined.tenant.Name,
                     joined.tenant.OperationalState,
+                    joined.tenant.PlanId,
+                    joined.tenant.ValidFrom,
+                    joined.tenant.ValidUntil,
                     joined.tenant.MaxActiveAccounts,
                     ProvisioningStatus = operation != null ? operation.Status : (ProvisioningOperationStatus?)null,
                     ManualInterventionRequired = operation != null && operation.ManualInterventionRequired,
@@ -67,17 +73,26 @@ public sealed class ListTenantsHandler(PlatformDbContext dbContext)
             .ThenByDescending(row => row.Id)
             .Skip((int)offset)
             .Take(query.PageSize)
+            .ToListAsync(cancellationToken);
+
+        var items = rows
             .Select(row => new TenantListItemSummary(
                 row.Id,
                 row.PublicId,
                 row.Name,
                 row.OperationalState,
+                TenantCommercialValidityEvaluator.CanAuthenticate(
+                    row.OperationalState,
+                    row.PlanId,
+                    row.ValidFrom,
+                    row.ValidUntil,
+                    utcNow),
                 row.MaxActiveAccounts,
                 row.ProvisioningStatus,
                 row.ManualInterventionRequired,
                 row.CreatedAtUtc,
                 row.UpdatedAtUtc))
-            .ToListAsync(cancellationToken);
+            .ToList();
 
         return new ListTenantsResult(items, query.Page, query.PageSize, totalCount, totalPages);
     }

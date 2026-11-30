@@ -3,7 +3,9 @@ using Saas.Platform.Api.Persistence;
 
 namespace Saas.Platform.Api.Features.Tenants.GetTenantById;
 
-public sealed class GetTenantByIdHandler(PlatformDbContext dbContext)
+public sealed class GetTenantByIdHandler(
+    PlatformDbContext dbContext,
+    TimeProvider timeProvider)
 {
     public async Task<TenantDetails?> HandleAsync(GetTenantByIdQuery query, CancellationToken cancellationToken)
     {
@@ -27,6 +29,6 @@ public sealed class GetTenantByIdHandler(PlatformDbContext dbContext)
 
         return row is null
             ? null
-            : TenantDetailsMapper.Map(row.Tenant, row.Operation);
+            : TenantDetailsMapper.Map(row.Tenant, row.Operation, timeProvider.GetUtcNow());
     }
 }

@@ -20,6 +20,44 @@ public sealed record CreateTenantHttpRequest(
 public sealed record UpdateTenantQuotaHttpRequest(
     int? MaxActiveAccounts);
 
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record CreatePlanHttpRequest(
+    string? Code,
+    string? Name,
+    int? MaxActiveAccounts);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record UpsertTenantSubscriptionHttpRequest(
+    Guid? PlanId,
+    DateOnly? ValidFrom,
+    DateOnly? ValidUntil);
+
+public sealed record PlanHttpResponse(
+    Guid Id,
+    string Code,
+    string Name,
+    int MaxActiveAccounts,
+    DateTimeOffset CreatedAtUtc);
+
+public sealed record PlanListHttpResponse(
+    IReadOnlyList<PlanHttpResponse> Items);
+
+public sealed record TenantSubscriptionHttpResponse(
+    Guid TenantId,
+    string PublicId,
+    string OperationalState,
+    int? EffectiveMaxActiveAccounts,
+    Guid? PlanId,
+    string? PlanCode,
+    string? PlanName,
+    int? PlanMaxActiveAccounts,
+    DateOnly? ValidFrom,
+    DateOnly? ValidUntil,
+    string CommercialValidityStatus,
+    bool MayAuthenticate,
+    string EvaluatedAtGmt6,
+    DateTimeOffset UpdatedAtUtc);
+
 public sealed record ProvisioningStagesHttpResponse(
     string InfrastructureInstance,
     string ServiceDatabases,

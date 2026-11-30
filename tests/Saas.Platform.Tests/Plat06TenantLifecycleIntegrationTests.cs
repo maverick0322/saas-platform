@@ -619,6 +619,15 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             var act = await leaseStore.TryCompleteAndActivateTenantAsync(acq.Token, tenantId, clock, true, true, ct);
             Assert.Equal(TenantActivationStatus.Activated, act.Status);
             completedAt = act.CompletedAtUtc;
+
+            var planCode = $"p06-{slug}";
+            Assert.True(Plan.TryCreate(planCode, $"Plan {slug}", Math.Max(maxAccounts, 100), clock.GetUtcNow(), out var plan, out _));
+            await using var subCtx = fixture.CreateDbContext(dbConn);
+            subCtx.Plans.Add(plan!);
+            var tenant = await subCtx.Tenants.SingleAsync(t => t.Id == tenantId, ct);
+            var todayGmt6 = TenantCommercialValidityEvaluator.GetGmtMinus6Date(clock.GetUtcNow());
+            Assert.True(tenant.TryAssignCommercialConditions(plan!, todayGmt6.AddDays(-1), todayGmt6.AddDays(30), clock.GetUtcNow(), out _, out _));
+            await subCtx.SaveChangesAsync(ct);
         }
         else
         {

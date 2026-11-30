@@ -265,7 +265,7 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
         Assert.Null(persistedOp.NextAttemptAtUtc);
         Assert.Equal(2, persistedOp.AttemptCount);
         Assert.Equal(TenantOperationalState.PendienteAdmin, persistedTenant.OperationalState);
-        Assert.False(persistedTenant.MayAuthenticate);
+        Assert.False(persistedTenant.CanAuthenticateAt(DateTimeOffset.UtcNow));
     }
 
     [Fact]
@@ -470,7 +470,7 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
         Assert.Equal(ProvisioningStageState.Confirmed, op.InfrastructureStageState);
         Assert.NotEqual(ProvisioningStageState.Confirmed, op.ServiceDatabasesStageState);
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
-        Assert.False(tenant.MayAuthenticate);
+        Assert.False(tenant.CanAuthenticateAt(DateTimeOffset.UtcNow));
     }
 
     [Fact]
@@ -574,7 +574,7 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
         Assert.Equal(ProvisioningStageState.Confirmed, op.InfrastructureStageState);
         Assert.NotEqual(ProvisioningStageState.Confirmed, op.ServiceDatabasesStageState);
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
-        Assert.False(tenant.MayAuthenticate);
+        Assert.False(tenant.CanAuthenticateAt(DateTimeOffset.UtcNow));
 
         // No debe haber regenerado el auth Secret ni escrito en el Secret de distribucion
         var authGet = await resourcesClient.GetSecretAsync(

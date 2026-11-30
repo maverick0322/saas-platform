@@ -57,7 +57,7 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
         Assert.Equal(DomainOperationalState.PendienteAdmin, accessBefore.Tenant.State);
         Assert.False(accessBefore.Tenant.MayAuthenticate);
 
-        var detailBefore = await new GetTenantByIdHandler(db)
+        var detailBefore = await new GetTenantByIdHandler(db, clock)
             .HandleAsync(new GetTenantByIdQuery(tenantId), ct);
         Assert.NotNull(detailBefore);
         Assert.Equal(DomainOperationalState.PendienteAdmin, detailBefore.OperationalState);
@@ -128,20 +128,20 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
             Assert.False(reader.GetBoolean(12)); // manual_intervention_required
         }
 
-        // Después de activar: ACTIVA y MayAuthenticate = true en handlers y gRPC.
+        // Después de activar técnicamente sin plan comercial asignado: ACTIVA pero MayAuthenticate = false (política PLAT-07).
         var accessAfter = await new GetTenantAccessStateHandler(db, clock)
             .HandleAsync(GetTenantAccessStateQuery.ByTenantId(tenantId), ct);
         Assert.Equal(GetTenantAccessStateStatus.Found, accessAfter.Status);
         Assert.NotNull(accessAfter.Tenant);
         Assert.Equal(DomainOperationalState.Activa, accessAfter.Tenant.State);
-        Assert.True(accessAfter.Tenant.MayAuthenticate);
+        Assert.False(accessAfter.Tenant.MayAuthenticate);
 
-        var detailAfter = await new GetTenantByIdHandler(db)
+        var detailAfter = await new GetTenantByIdHandler(db, clock)
             .HandleAsync(new GetTenantByIdQuery(tenantId), ct);
         Assert.NotNull(detailAfter);
         Assert.Equal(DomainOperationalState.Activa, detailAfter.OperationalState);
         Assert.Equal(TenantOperationalStateExtensions.ActivaCode, detailAfter.OperationalStateCode);
-        Assert.True(detailAfter.MayAuthenticate);
+        Assert.False(detailAfter.MayAuthenticate);
         Assert.NotNull(detailAfter.InitialProvisioning);
         Assert.Equal(ProvisioningOperationStatus.Completed, detailAfter.InitialProvisioning.Status);
         Assert.Equal(ProvisioningOperationStatusExtensions.CompletedCode, detailAfter.InitialProvisioning.StatusCode);
@@ -152,7 +152,7 @@ public sealed class Plat05dTenantActivationIntegrationTests(PostgreSqlFixture fi
             SyntheticTestServiceKey,
             ct);
         Assert.Equal(ProtoOperationalState.Activa, grpcAfter.State);
-        Assert.True(grpcAfter.MayAuthenticate);
+        Assert.False(grpcAfter.MayAuthenticate);
     }
 
     [Fact]

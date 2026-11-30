@@ -444,6 +444,21 @@ internal static class TenantAdminEndpoints
                 await AdminProblemDetailsWriter.WriteQuotaReductionNotSupportedAsync(httpContext);
                 return;
 
+            case UpdateTenantQuotaStatus.ExceedsPlanLimit:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "UpdateTenantQuota",
+                    "ExceedsPlanLimit",
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteQuotaExceedsPlanLimitAsync(
+                    httpContext,
+                    result.ValidationErrors is { Count: > 0 }
+                        ? result.ValidationErrors[0].Message
+                        : "Requested MaxActiveAccounts exceeds the assigned plan limit.");
+                return;
+
             case UpdateTenantQuotaStatus.NotFound:
                 await AdminProblemDetailsWriter.WriteNotFoundAsync(httpContext);
                 return;
@@ -681,7 +696,7 @@ internal static class TenantAdminEndpoints
         }
     }
 
-    private static async Task<Guid?> TryParseTenantRouteIdAsync(string tenantId, HttpContext httpContext)
+    internal static async Task<Guid?> TryParseTenantRouteIdAsync(string tenantId, HttpContext httpContext)
     {
         if (!Guid.TryParse(tenantId, out var parsedTenantId) || parsedTenantId == Guid.Empty)
         {
@@ -692,7 +707,7 @@ internal static class TenantAdminEndpoints
         return parsedTenantId;
     }
 
-    private static async Task<(bool Valid, Guid ExpectedStamp)> TryParseExpectedTenantVersionAsync(HttpContext httpContext)
+    internal static async Task<(bool Valid, Guid ExpectedStamp)> TryParseExpectedTenantVersionAsync(HttpContext httpContext)
     {
         if (!httpContext.Request.Headers.TryGetValue(ExpectedTenantVersionRequestHeader, out var values))
         {
@@ -722,7 +737,7 @@ internal static class TenantAdminEndpoints
         return (true, parsedStamp);
     }
 
-    private static async Task<(bool Authorized, Guid ActorSubjectId)> TryAuthorizeMutationAsync(
+    internal static async Task<(bool Authorized, Guid ActorSubjectId)> TryAuthorizeMutationAsync(
         HttpContext httpContext,
         IIdentityAccountVerifier identityVerifier,
         CancellationToken cancellationToken)
@@ -786,7 +801,7 @@ internal static class TenantAdminEndpoints
             cancellationToken);
     }
 
-    private static Task WriteValidationErrorsAsync(
+    internal static Task WriteValidationErrorsAsync(
         HttpContext httpContext,
         string type,
         string title,
@@ -836,7 +851,7 @@ internal static class TenantAdminEndpoints
             "The request body must be a valid JSON object matching CreateTenantRequest.",
             cancellationToken);
 
-    private static async Task<(bool Success, TRequest? Request, IReadOnlyList<ValidationErrorItemResponse> Errors)>
+    internal static async Task<(bool Success, TRequest? Request, IReadOnlyList<ValidationErrorItemResponse> Errors)>
         TryReadJsonRequestAsync<TRequest>(
             HttpRequest request,
             string malformedHint,

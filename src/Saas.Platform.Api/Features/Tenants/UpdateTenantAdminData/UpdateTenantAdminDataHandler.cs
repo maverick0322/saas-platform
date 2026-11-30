@@ -52,12 +52,13 @@ public sealed class UpdateTenantAdminDataHandler(
             return new UpdateTenantAdminDataResult(UpdateTenantAdminDataStatus.ConcurrencyConflict);
         }
 
+        var nowUtc = timeProvider.GetUtcNow();
         if (!tenant.TryUpdateAdministrativeData(
                 command.HasName,
                 command.Name,
                 command.HasContactEmail,
                 command.ContactEmail,
-                timeProvider.GetUtcNow(),
+                nowUtc,
                 out var changed,
                 out var validationErrors))
         {
@@ -71,7 +72,7 @@ public sealed class UpdateTenantAdminDataHandler(
             return new UpdateTenantAdminDataResult(UpdateTenantAdminDataStatus.ConcurrencyConflict);
         }
 
-        var details = await TenantLifecyclePersistence.LoadDetailsAsync(dbContext, tenant, cancellationToken);
+        var details = await TenantLifecyclePersistence.LoadDetailsAsync(dbContext, tenant, nowUtc, cancellationToken);
         return new UpdateTenantAdminDataResult(
             changed ? UpdateTenantAdminDataStatus.Updated : UpdateTenantAdminDataStatus.NoChange,
             details);

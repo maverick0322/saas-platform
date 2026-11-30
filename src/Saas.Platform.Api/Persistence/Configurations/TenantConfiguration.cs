@@ -29,6 +29,10 @@ internal sealed class TenantConfiguration : IEntityTypeConfiguration<Tenant>
             tableBuilder.HasCheckConstraint(
                 "ck_tenants_max_active_accounts_positive",
                 $"max_active_accounts IS NULL OR max_active_accounts >= {Tenant.MinMaxActiveAccounts}");
+
+            tableBuilder.HasCheckConstraint(
+                "ck_tenants_commercial_conditions_coherent",
+                "(plan_id IS NULL AND valid_from IS NULL AND valid_until IS NULL) OR (plan_id IS NOT NULL AND valid_from IS NOT NULL AND valid_until IS NOT NULL AND valid_until > valid_from)");
         });
 
         builder.HasKey(tenant => tenant.Id)
@@ -56,6 +60,17 @@ internal sealed class TenantConfiguration : IEntityTypeConfiguration<Tenant>
         builder.Property(tenant => tenant.MaxActiveAccounts)
             .HasColumnName("max_active_accounts");
 
+        builder.Property(tenant => tenant.PlanId)
+            .HasColumnName("plan_id");
+
+        builder.Property(tenant => tenant.ValidFrom)
+            .HasColumnName("valid_from")
+            .HasColumnType("date");
+
+        builder.Property(tenant => tenant.ValidUntil)
+            .HasColumnName("valid_until")
+            .HasColumnType("date");
+
         builder.Property(tenant => tenant.OperationalState)
             .HasColumnName("operational_state")
             .HasMaxLength(Tenant.OperationalStateMaxLength)
@@ -65,8 +80,6 @@ internal sealed class TenantConfiguration : IEntityTypeConfiguration<Tenant>
             .HasDefaultValue(TenantOperationalState.PendienteAdmin)
             .ValueGeneratedNever()
             .IsRequired();
-
-        builder.Ignore(tenant => tenant.MayAuthenticate);
 
         builder.Property(tenant => tenant.CreatedAtUtc)
             .HasColumnName("created_at_utc")
@@ -84,5 +97,14 @@ internal sealed class TenantConfiguration : IEntityTypeConfiguration<Tenant>
         builder.HasIndex(tenant => tenant.PublicId)
             .IsUnique()
             .HasDatabaseName("ux_tenants_public_id");
+
+        builder.HasIndex(tenant => tenant.PlanId)
+            .HasDatabaseName("ix_tenants_plan_id");
+
+        builder.HasOne<Plan>()
+            .WithMany()
+            .HasForeignKey(tenant => tenant.PlanId)
+            .HasConstraintName("fk_tenants_plans_plan_id")
+            .OnDelete(DeleteBehavior.Restrict);
     }
 }

@@ -230,7 +230,7 @@ public sealed class ProvisioningWorkerIntegrationTests(PostgreSqlFixture fixture
         Assert.Equal(ProvisioningCycleOutcome.Idle, cycle4.Outcome);
 
         await using var verifyContext = fixture.CreateDbContext(dbConnectionString);
-        var loaded = await new GetTenantByIdHandler(verifyContext).HandleAsync(new GetTenantByIdQuery(created.Id), ct);
+        var loaded = await new GetTenantByIdHandler(verifyContext, TimeProvider.System).HandleAsync(new GetTenantByIdQuery(created.Id), ct);
         Assert.NotNull(loaded?.InitialProvisioning);
         Assert.Equal(ProvisioningOperationStatus.FailedRetryable, loaded.InitialProvisioning.Status);
         Assert.Equal(3, loaded.InitialProvisioning.AttemptCount);
@@ -420,7 +420,7 @@ public sealed class ProvisioningWorkerIntegrationTests(PostgreSqlFixture fixture
             var tenantA = await checkSimContext.Tenants.SingleAsync(t => t.Id == createdA.Id, ct);
             var opA = await checkSimContext.TenantProvisioningOperations.SingleAsync(o => o.TenantId == createdA.Id, ct);
             Assert.Equal(TenantOperationalState.PendienteAdmin, tenantA.OperationalState);
-            Assert.False(tenantA.MayAuthenticate);
+            Assert.False(tenantA.CanAuthenticateAt(DateTimeOffset.UtcNow));
             Assert.Equal(ProvisioningStageState.VerificationRequired, opA.InfrastructureStageState);
             Assert.Equal("SIMULATED_EVIDENCE_REJECTED", opA.LastErrorCode);
             Assert.True(opA.ManualInterventionRequired);
@@ -445,7 +445,7 @@ public sealed class ProvisioningWorkerIntegrationTests(PostgreSqlFixture fixture
         var opB = await verifyContext.TenantProvisioningOperations.SingleAsync(o => o.TenantId == createdB.Id, ct);
 
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenantB.OperationalState);
-        Assert.False(tenantB.MayAuthenticate);
+        Assert.False(tenantB.CanAuthenticateAt(DateTimeOffset.UtcNow));
         Assert.Equal(ProvisioningOperationStatus.FailedRetryable, opB.Status);
         Assert.Null(opB.CompletedAtUtc);
         Assert.Equal("REAL_ACTIVATION_NOT_ENABLED", opB.LastErrorCode);
@@ -795,7 +795,7 @@ public sealed class ProvisioningWorkerIntegrationTests(PostgreSqlFixture fixture
         Assert.Equal(ProvisioningOperationStatus.FailedRetryable, op.Status);
         Assert.Equal("REAL_ACTIVATION_NOT_ENABLED", op.LastErrorCode);
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
-        Assert.False(tenant.MayAuthenticate);
+        Assert.False(tenant.CanAuthenticateAt(DateTimeOffset.UtcNow));
     }
 
     private async Task<string> CreateMigratedIsolatedDatabaseAsync(string suffix, CancellationToken ct)

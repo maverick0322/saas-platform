@@ -11,9 +11,11 @@ info:
     revision y aprobacion formal previa a PLAT-04B).
 
     Estado normativo y seguridad:
-    - Incluye registro, consulta y operaciones administrativas del ciclo de vida de clinicas (PLAT-06):
-      actualizacion administrativa (`PATCH`), aumento de cuota (`PUT /quota`), suspension (`POST /suspend`)
-      y reactivacion administrativa (`POST /reactivate`), manteniendo fuera planes comerciales y vigencias (PLAT-07).
+    - Incluye registro, consulta y operaciones administrativas del ciclo de vida de clinicas (PLAT-06) y el cierre funcional
+      de planes comerciales, vigencias GMT-6 y agregados BI propios de Platform (PLAT-07):
+      - Ciclo de vida (`PATCH`, `PUT /quota`, `POST /suspend`, `POST /reactivate`), manteniendo `mayAuthenticate = OperationalState == ACTIVA && CommercialValidityStatus == VALID` en GMT-6 (`[ValidFrom, ValidUntil)`).
+      - Catalogo minimo de planes (`POST /v1/plans`, `GET /v1/plans`) y condiciones comerciales (`GET/PUT /v1/tenants/{tenantId}/subscription`).
+      - Agregados propietarios para BI (`GET /v1/bi/aggregates/tenants-by-state`, `GET /v1/bi/aggregates/contracted-capacity`).
     - Adopta IDENTITY-SEC-01 (JWT Bearer RS256 emitido exclusivamente por saas-identity,
       iss=saas-identity, aud=vital-saas, ClockSkew=30s, MapInboundClaims=false, rol cerrado SUPER_ADMIN
       y ausencia obligatoria del claim tenant_id).
@@ -32,7 +34,11 @@ security:
   - bearerAuth: []
 tags:
   - name: Tenants
-    description: Catalogo global administrativo de clinicas y estado inicial de aprovisionamiento (exclusivo SUPER_ADMIN)
+    description: Catalogo global administrativo de clinicas, suscripciones comerciales y estado inicial de aprovisionamiento (exclusivo SUPER_ADMIN)
+  - name: Plans
+    description: Catalogo minimo de planes comerciales de Platform (exclusivo SUPER_ADMIN)
+  - name: BI
+    description: Agregados propietarios de Platform para composicion REST del dashboard BI (exclusivo SUPER_ADMIN)
 paths:
   /v1/tenants:
     post:
@@ -370,7 +376,11 @@ paths:
         '404':
           $ref: '#/components/responses/TenantNotFound'
         '409':
-          $ref: '#/components/responses/ConcurrencyConflict'
+          description: Conflicto de concurrencia (`CONCURRENCY_CONFLICT`) o cuota superior al tope del plan asignado (`QUOTA_EXCEEDS_PLAN_LIMIT`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
         '422':
           $ref: '#/components/responses/QuotaReductionNotSupported'
         '503':
@@ -451,6 +461,169 @@ paths:
           $ref: '#/components/responses/TenantNotFound'
         '409':
           $ref: '#/components/responses/LifecycleStateOrConcurrencyConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/tenants/{tenantId}/subscription:
+    get:
+      tags:
+        - Tenants
+      summary: Consultar condiciones comerciales y vigencia efectiva de la clinica
+      operationId: getTenantSubscription
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+      responses:
+        '200':
+          description: Condiciones comerciales vigentes y decision efectiva de acceso en GMT-6.
+          headers:
+            X-Tenant-Version:
+              $ref: '#/components/headers/TenantVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantSubscriptionResponse'
+        '400':
+          $ref: '#/components/responses/InvalidTenantIdBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    put:
+      tags:
+        - Tenants
+      summary: Asignar o actualizar plan y ventana de vigencia comercial (GMT-6)
+      description: |
+        Asigna un plan existente y ventana `[validFrom, validUntil)` sin reducir automaticamente `maxActiveAccounts`,
+        sin reactivar clinicas `SUSPENDIDA` ni modificar credenciales o cuentas en Identity.
+      operationId: upsertTenantSubscription
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+        - $ref: '#/components/parameters/ExpectedTenantVersionRequired'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertTenantSubscriptionRequest'
+      responses:
+        '200':
+          description: Condiciones comerciales actualizadas o sin cambios efectivos.
+          headers:
+            X-Tenant-Version:
+              $ref: '#/components/headers/TenantVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantSubscriptionResponse'
+        '400':
+          $ref: '#/components/responses/ValidationBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Clinica o plan comercial no encontrados (`TENANT_NOT_FOUND` o `PLAN_NOT_FOUND`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Conflicto de version (`CONCURRENCY_CONFLICT`), cuota excede limite del plan (`QUOTA_EXCEEDS_PLAN_LIMIT`) o cuota del tenant invalida (`INVALID_TENANT_QUOTA`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/plans:
+    post:
+      tags:
+        - Plans
+      summary: Crear un plan comercial en el catalogo global
+      operationId: createPlan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePlanRequest'
+      responses:
+        '201':
+          description: Plan comercial creado.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlanResponse'
+        '400':
+          $ref: '#/components/responses/ValidationBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/PlanCodeConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags:
+        - Plans
+      summary: Listar catalogo de planes comerciales
+      operationId: listPlans
+      responses:
+        '200':
+          description: Listado ordenado de planes comerciales.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlanListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/bi/aggregates/tenants-by-state:
+    get:
+      tags:
+        - BI
+      summary: Agregado propietario de clinicas por estado operativo (CU-16)
+      operationId: getBiTenantsByOperationalState
+      responses:
+        '200':
+          description: Sobre BI con conteo de clinicas por estado operativo (`evaluatedAt` en GMT-6).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BiTenantsByStateEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/bi/aggregates/contracted-capacity:
+    get:
+      tags:
+        - BI
+      summary: Agregado propietario de capacidad contratada por clinica y plan (CU-16)
+      operationId: getBiContractedCapacity
+      responses:
+        '200':
+          description: Sobre BI con cuotas efectivas por tenant y plan (`evaluatedAt` en GMT-6).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BiContractedCapacityEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
 components:
@@ -601,6 +774,228 @@ components:
           format: int32
           minimum: 1
           example: 40
+    CommercialValidityStatus:
+      type: string
+      enum:
+        - NOT_ASSIGNED
+        - NOT_STARTED
+        - VALID
+        - EXPIRED
+    CreatePlanRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - name
+        - maxActiveAccounts
+      properties:
+        code:
+          type: string
+          minLength: 2
+          maxLength: 64
+          pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$'
+        name:
+          type: string
+          minLength: 2
+          maxLength: 150
+        maxActiveAccounts:
+          type: integer
+          format: int32
+          minimum: 1
+    PlanResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - code
+        - name
+        - maxActiveAccounts
+        - createdAtUtc
+      properties:
+        id:
+          type: string
+          format: uuid
+        code:
+          type: string
+        name:
+          type: string
+        maxActiveAccounts:
+          type: integer
+          format: int32
+        createdAtUtc:
+          type: string
+          format: date-time
+    PlanListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlanResponse'
+    UpsertTenantSubscriptionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - planId
+        - validFrom
+        - validUntil
+      properties:
+        planId:
+          type: string
+          format: uuid
+        validFrom:
+          type: string
+          format: date
+        validUntil:
+          type: string
+          format: date
+    TenantSubscriptionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - tenantId
+        - publicId
+        - operationalState
+        - effectiveMaxActiveAccounts
+        - planId
+        - planCode
+        - planName
+        - planMaxActiveAccounts
+        - validFrom
+        - validUntil
+        - commercialValidityStatus
+        - mayAuthenticate
+        - evaluatedAtGmt6
+        - updatedAtUtc
+      properties:
+        tenantId:
+          type: string
+          format: uuid
+        publicId:
+          type: string
+        operationalState:
+          $ref: '#/components/schemas/TenantOperationalState'
+        effectiveMaxActiveAccounts:
+          type: integer
+          format: int32
+          nullable: true
+        planId:
+          type: string
+          format: uuid
+          nullable: true
+        planCode:
+          type: string
+          nullable: true
+        planName:
+          type: string
+          nullable: true
+        planMaxActiveAccounts:
+          type: integer
+          format: int32
+          nullable: true
+        validFrom:
+          type: string
+          format: date
+          nullable: true
+        validUntil:
+          type: string
+          format: date
+          nullable: true
+        commercialValidityStatus:
+          $ref: '#/components/schemas/CommercialValidityStatus'
+        mayAuthenticate:
+          type: boolean
+        evaluatedAtGmt6:
+          type: string
+          format: date-time
+        updatedAtUtc:
+          type: string
+          format: date-time
+    BiTenantsByStateEnvelope:
+      type: object
+      required: [kpiKey, status, data, evaluatedAt]
+      properties:
+        kpiKey:
+          type: string
+          example: platform.tenants_by_operational_state
+        status:
+          type: string
+          enum: [AVAILABLE, UNAVAILABLE, NOT_APPLICABLE]
+        data:
+          type: object
+          required: [totalTenants, byOperationalState]
+          properties:
+            totalTenants:
+              type: integer
+              format: int64
+            byOperationalState:
+              type: array
+              items:
+                type: object
+                required: [operationalState, count]
+                properties:
+                  operationalState:
+                    $ref: '#/components/schemas/TenantOperationalState'
+                  count:
+                    type: integer
+                    format: int64
+        evaluatedAt:
+          type: string
+          format: date-time
+    BiContractedCapacityEnvelope:
+      type: object
+      required: [kpiKey, status, data, evaluatedAt]
+      properties:
+        kpiKey:
+          type: string
+          example: platform.contracted_capacity
+        status:
+          type: string
+          enum: [AVAILABLE, UNAVAILABLE, NOT_APPLICABLE]
+        data:
+          type: object
+          required:
+            - totalTenants
+            - tenantsWithPlan
+            - tenantsWithoutPlan
+            - tenantsWithApplicableQuota
+            - tenantsWithoutApplicableQuota
+            - totalEffectiveMaxActiveAccounts
+            - byPlan
+            - tenants
+          properties:
+            totalTenants:
+              type: integer
+              format: int64
+            tenantsWithPlan:
+              type: integer
+              format: int64
+            tenantsWithoutPlan:
+              type: integer
+              format: int64
+            tenantsWithApplicableQuota:
+              type: integer
+              format: int64
+            tenantsWithoutApplicableQuota:
+              type: integer
+              format: int64
+            totalEffectiveMaxActiveAccounts:
+              type: integer
+              format: int64
+            byPlan:
+              type: array
+              items:
+                type: object
+            tenants:
+              type: array
+              items:
+                type: object
+        evaluatedAt:
+          type: string
+          format: date-time
     ProvisioningStagesResponse:
       type: object
       additionalProperties: false
@@ -1090,3 +1485,9 @@ components:
                 instance: /v1/tenants/019abc12-3456-7000-8000-000000000101/quota
                 code: QUOTA_REDUCTION_NOT_SUPPORTED
                 traceId: 00-7e3f1a9b2c4d5e6f7a8b9c0d1e2f3a4b-9999999999999992-00
+    PlanCodeConflict:
+      description: Ya existe un plan comercial registrado con el mismo `code` normalizado (`PLAN_CODE_CONFLICT`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'

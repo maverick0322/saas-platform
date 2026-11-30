@@ -54,12 +54,21 @@ internal static class TenantLifecyclePersistence
         }
     }
 
+    public static Task<Plan?> FindPlanByIdAsync(
+        PlatformDbContext dbContext,
+        Guid planId,
+        CancellationToken cancellationToken) =>
+        dbContext.Plans
+            .AsNoTracking()
+            .SingleOrDefaultAsync(plan => plan.Id == planId, cancellationToken);
+
     public static async Task<TenantDetails> LoadDetailsAsync(
         PlatformDbContext dbContext,
         Tenant tenant,
+        DateTimeOffset evaluatedAtUtc,
         CancellationToken cancellationToken)
     {
         var operation = await FindReadOnlyOperationAsync(dbContext, tenant.Id, cancellationToken);
-        return TenantDetailsMapper.Map(tenant, operation);
+        return TenantDetailsMapper.Map(tenant, operation, evaluatedAtUtc);
     }
 }

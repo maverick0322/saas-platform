@@ -48,7 +48,8 @@ public sealed class SuspendTenantHandler(
             return new SuspendTenantResult(SuspendTenantStatus.ConcurrencyConflict);
         }
 
-        if (!tenant.TrySuspend(timeProvider.GetUtcNow(), out var domainStatus))
+        var nowUtc = timeProvider.GetUtcNow();
+        if (!tenant.TrySuspend(nowUtc, out var domainStatus))
         {
             return new SuspendTenantResult(
                 SuspendTenantStatus.InvalidStateTransition,
@@ -61,7 +62,7 @@ public sealed class SuspendTenantHandler(
             return new SuspendTenantResult(SuspendTenantStatus.ConcurrencyConflict);
         }
 
-        var details = await TenantLifecyclePersistence.LoadDetailsAsync(dbContext, tenant, cancellationToken);
+        var details = await TenantLifecyclePersistence.LoadDetailsAsync(dbContext, tenant, nowUtc, cancellationToken);
         return new SuspendTenantResult(
             transitioned ? SuspendTenantStatus.Suspended : SuspendTenantStatus.AlreadySuspended,
             details);

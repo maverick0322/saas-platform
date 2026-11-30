@@ -49,8 +49,9 @@ public sealed class ReactivateTenantHandler(
             return new ReactivateTenantResult(ReactivateTenantStatus.ConcurrencyConflict);
         }
 
+        var nowUtc = timeProvider.GetUtcNow();
         var operation = await TenantLifecyclePersistence.FindReadOnlyOperationAsync(dbContext, tenant.Id, cancellationToken);
-        if (!tenant.TryReactivate(operation, timeProvider.GetUtcNow(), out var domainStatus, out var failureReason))
+        if (!tenant.TryReactivate(operation, nowUtc, out var domainStatus, out var failureReason))
         {
             var mappedStatus = domainStatus == TenantReactivationStatus.InvalidState
                 ? ReactivateTenantStatus.InvalidStateTransition
@@ -65,7 +66,7 @@ public sealed class ReactivateTenantHandler(
             return new ReactivateTenantResult(ReactivateTenantStatus.ConcurrencyConflict);
         }
 
-        var details = TenantDetailsMapper.Map(tenant, operation);
+        var details = TenantDetailsMapper.Map(tenant, operation, nowUtc);
         return new ReactivateTenantResult(
             reactivated ? ReactivateTenantStatus.Reactivated : ReactivateTenantStatus.AlreadyActive,
             details);

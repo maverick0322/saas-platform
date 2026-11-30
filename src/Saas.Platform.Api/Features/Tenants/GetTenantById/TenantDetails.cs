@@ -21,7 +21,7 @@ public sealed record TenantDetails(
 
 internal static class TenantDetailsMapper
 {
-    public static TenantDetails Map(Tenant tenant, TenantProvisioningOperation? operation) =>
+    public static TenantDetails Map(Tenant tenant, TenantProvisioningOperation? operation, DateTimeOffset evaluatedAtUtc) =>
         new(
             tenant.Id,
             tenant.PublicId,
@@ -29,7 +29,7 @@ internal static class TenantDetailsMapper
             tenant.ContactEmail,
             tenant.OperationalState,
             tenant.OperationalState.ToCode(),
-            tenant.MayAuthenticate,
+            tenant.CanAuthenticateAt(evaluatedAtUtc),
             tenant.MaxActiveAccounts,
             tenant.CreatedAtUtc,
             tenant.UpdatedAtUtc,
