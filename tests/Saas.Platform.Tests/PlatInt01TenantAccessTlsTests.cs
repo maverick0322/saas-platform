@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using Google.Protobuf;
 using Grpc.Core;
 using Grpc.Net.Client;
@@ -43,7 +44,7 @@ public sealed class PlatInt01TenantAccessTlsTests(PostgreSqlFixture fixture) : I
 
         var identityKey = InternalGrpcTestPkiBundle.GenerateCredential();
         var clinicalKey = InternalGrpcTestPkiBundle.GenerateCredential();
-        using var pki = InternalGrpcTestPkiBundle.Create();
+        using var pki = InternalGrpcTestPkiBundle.Create(includeLoopbackIpSan: false);
         var (httpPort, grpcPort) = AllocateTwoDistinctPorts();
 
         var app = StartApiHost(
@@ -76,15 +77,17 @@ public sealed class PlatInt01TenantAccessTlsTests(PostgreSqlFixture fixture) : I
             Assert.Equal(HttpStatusCode.OK, (await httpClient.GetAsync("/health/live", ct)).StatusCode);
             Assert.Equal(HttpStatusCode.OK, (await httpClient.GetAsync("/health/ready", ct)).StatusCode);
 
-            // Untrusted CA & wrong DNS hostname rejected by TLS client
+            // Correct server identity with an untrusted CA.
             using var untrustedCa = InternalGrpcTestPkiBundle.Create();
             using var untrustedChannel = GrpcTlsChannelFactory.CreateChannel($"https://localhost:{grpcPort}", untrustedCa.CaCertificatePath, NullLogger.Instance);
             await Assert.ThrowsAsync<RpcException>(() =>
                 CallAsync(untrustedChannel.CreateCallInvoker(), new GetTenantAccessStateRequest { Slug = "clinica-int01" }, identityKey, ct));
 
-            using var wrongHostChannel = GrpcTlsChannelFactory.CreateChannel($"https://wrong.internal:{grpcPort}", pki.CaCertificatePath, NullLogger.Instance);
-            await Assert.ThrowsAsync<RpcException>(() =>
+            // Same listener and CA as localhost, but the certificate has no loopback IP SAN.
+            using var wrongHostChannel = pki.CreateTrustedChannel(grpcPort, host: "127.0.0.1");
+            var wrongHost = await Assert.ThrowsAsync<RpcException>(() =>
                 CallAsync(wrongHostChannel.CreateCallInvoker(), new GetTenantAccessStateRequest { Slug = "clinica-int01" }, identityKey, ct));
+            Assert.IsType<AuthenticationException>(wrongHost.Status.DebugException?.GetBaseException());
 
             // Plaintext h2c attempt against TLS listener is rejected (no h2c fallback)
             using var h2cChannel = GrpcChannel.ForAddress($"http://127.0.0.1:{grpcPort}");

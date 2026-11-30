@@ -83,7 +83,7 @@
 
 ---
 
-## 4. Validaciones observadas y condiciones pendientes
+## 4. Validaciones de la implementación original y condiciones de integración
 
 - **Build Release (.NET 10 SDK `mcr.microsoft.com/dotnet/sdk:10.0.402-noble`):** `0 Warning(s), 0 Error(s)`.
 - **Suite completa (`dotnet test Saas.Platform.sln --configuration Release --no-build --verbosity minimal -- xUnit.ParallelizeTestCollections=false`):** **`Passed! - Failed: 0, Passed: 293, Skipped: 0, Total: 293, Duration: 1 m 47 s`** (incluye [PlatInt01TenantAccessTlsTests.cs](file:///c:/Users/meler/saas-vital/saas-platform/tests/Saas.Platform.Tests/PlatInt01TenantAccessTlsTests.cs) sobre Kestrel HTTPS/HTTP2 real y PostgreSQL 17).
@@ -91,3 +91,10 @@
   1. Emisión y montaje de certificados/Secrets en Infraestructura.
   2. Prueba coordinada en vivo con `saas-identity` sobre TLS con credencial exclusiva y semántica `may_authenticate` de `PLAT-07`.
   3. Implementación y prueba coordinada del cliente consumidor en `saas-clinical`.
+  4. Conciliación en integración del endpoint HTTPS, SAN y CA del canal saliente `Platform -> Identity` (`IdentityPreparation`). La acreditación de TLS de PLAT-INT-01 se limita al listener de `TenantAccessService` en Platform.
+
+## 5. Precisión de la prueba TLS (PLAT-INT-01-FIX)
+
+- El certificado sintético tiene SAN DNS `localhost`. La prueba completa la llamada gRPC por HTTPS con ese nombre y usa la misma CA para consultar el mismo listener mediante `127.0.0.1`, dirección ausente del SAN. La excepción de autenticación TLS permite distinguir este rechazo de un fallo de DNS o de conexión TCP.
+- Se conservan las comprobaciones independientes de CA no confiable y rechazo de h2c. La interoperabilidad en vivo con Identity y Clinical sigue pendiente, al igual que la implementación del cliente en Clinical.
+- El [contrato Platform–Identity](contracts/INTEGRACION_PLATFORM_IDENTITY_v1.md) recoge el estado de los canales y sus requisitos de transporte.

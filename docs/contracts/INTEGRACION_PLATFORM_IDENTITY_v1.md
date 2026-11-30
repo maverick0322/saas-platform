@@ -1,6 +1,6 @@
 # Integración técnica Platform - Identity (gRPC v1)
 
-Documento de entrega para el desarrollador y agente de `saas-platform`. Este repositorio **no** implementa código de servicio todavía (`APP-00`); aquí queda congelado el contrato Protobuf compartido y las especificaciones exactas que `saas-platform` debe implementar para conectarse con `saas-identity` (ya operativo en Docker).
+Este documento describe el contrato gRPC v1 compartido y el estado de integración de sus canales.
 
 > Contrato congelado: [`platform_identity.proto`](proto/platform_identity/v1/platform_identity.proto) (`package vital.platform_identity.v1`, `csharp_namespace = "Saas.Contracts.PlatformIdentity.V1"`). Este archivo `.proto` no se modifica unilateralmente.
 
@@ -16,24 +16,15 @@ Documento de entrega para el desarrollador y agente de `saas-platform`. Este rep
 
 ---
 
-## 2. Lo que debe implementar `saas-platform`
+## 2. Canales de integración
 
-### A. Cliente gRPC hacia `saas-identity` (`ProvisionInitialClinicAdmin`)
+### A. Platform → Identity (`ProvisionInitialClinicAdmin`)
 
-1. **Referencia Protobuf (.csproj de Infrastructure):**
-   ```xml
-   <PackageReference Include="Google.Protobuf" Version="3.*" />
-   <PackageReference Include="Grpc.Net.Client" Version="2.*" />
-   <PackageReference Include="Grpc.Tools" Version="2.*" PrivateAssets="All" />
-   <Protobuf Include="...\platform_identity\v1\platform_identity.proto" GrpcServices="Client" />
-   ```
-2. **Dirección destino (HTTP/2 cleartext `h2c`):**
-   - Red Docker compartida: `http://identity-api:8082`
-   - Desarrollo local en host Windows: `http://localhost:5082`
-3. **Autenticación servicio-a-servicio:**
+1. **Transporte pendiente de conciliar en integración.** Acordar el endpoint HTTPS de Identity, el SAN del certificado y la CA que validará Platform para el canal de aprovisionamiento (`IdentityPreparation`). La acreditación de PLAT-INT-01 cubre el listener de `TenantAccessService` en Platform.
+2. **Autenticación servicio-a-servicio:**
    - Enviar cabecera de metadata gRPC: `x-internal-service-key`.
    - Secreto exclusivo e independiente por relación direccional (inyectado por configuración/Secrets, nunca publicado ni reutilizado entre consumidores).
-4. **Timeout y reintentos (`CU-11 A3`) y condición de activación (`ADR-0002` / `ADR-0003`):**
+3. **Timeout y reintentos (`CU-11 A3`) y condición de activación (`ADR-0002` / `ADR-0003`):**
    - Deadline recomendado por llamada: **5 segundos** (`DateTime.UtcNow.AddSeconds(5)`).
    - Al registrar una clínica (`POST /v1/tenants`), Platform debe:
      1. Persistir primero el tenant en `PENDIENTE_ADMIN` junto con un `provisioning_request_id` único (UUID) y los datos estables del administrador inicial en la base privada de Platform dentro de la misma transacción ACID.
@@ -55,9 +46,12 @@ Documento de entrega para el desarrollador y agente de `saas-platform`. Este rep
 
 ---
 
-### B. Servidor gRPC que expone `saas-platform` (`GetTenantAccessState`, actualizado por PLAT-INT-01)
+### B. Identity → Platform y Clinical → Platform (`GetTenantAccessState`)
 
 `saas-platform` expone el servicio Protobuf `TenantAccessService` con **TLS obligatorio** y **autenticación segregada por consumidor**:
+
+- **Identity → Platform.** Las pruebas de Platform acreditan el TLS obligatorio del listener. Queda pendiente la interoperabilidad en vivo con Identity.
+- **Clinical → Platform.** TLS obligatorio en el mismo listener. Quedan pendientes la implementación del cliente en Clinical y su interoperabilidad en vivo. Platform asigna a Clinical su propia credencial mediante `InternalGrpc:Consumers:Clinical:ServiceKey`.
 
 1. **Transporte TLS obligatorio en puerto `8092` (sin fallback a `h2c`):**
    - Dirección HTTPS interna: `https://<host-platform>:8092` (puerto por defecto `8092`).
@@ -82,31 +76,7 @@ Documento de entrega para el desarrollador y agente de `saas-platform`. Este rep
      - Una clínica `SUSPENDIDA` no cumple las condiciones de acceso (`may_authenticate = false`) aunque tenga vigencia comercial válida.
    - `max_active_accounts` representa la cuota efectiva del tenant (`int32`, mínimo `1`), no necesariamente la capacidad máxima del plan asignado.
    - `saas-identity` conserva la responsabilidad de cuentas, sesiones y comprobación de ocupación contra `max_active_accounts`, utilizando `may_authenticate` como decisión efectiva de acceso sin inferirla únicamente de `state`.
-   - **Estado de integración:** la compatibilidad semántica con `saas-identity` derivada de PLAT-07 permanece **pendiente de aceptación y prueba coordinada** (este documento no afirma que Identity ya haya sido adaptado ni modifica el `.proto` congelado ni el transporte).
+   - **Estado de integración:** la compatibilidad semántica con `saas-identity` derivada de PLAT-07 permanece **pendiente de aceptación y prueba coordinada**.
    - **Prohibido devolver** datos de facturación, teléfono/correo personal del administrador o datos clínicos.
 4. **Fallo cerrado en `saas-identity`:**
    - Ante `Unavailable`, `DeadlineExceeded` o `Unauthenticated`, `saas-identity` rechaza logins, refreshes y altas/reactivaciones de personal con HTTP `503 TENANT_STATE_UNAVAILABLE`.
-
----
-
-## 3. Pruebas rápidas contra `saas-identity` en vivo (`grpcurl`)
-
-`saas-identity` ya expone el servidor gRPC en `localhost:5082` (con `Grpc.AspNetCore.Server.Reflection` habilitado en Development) y modo de correo `LogOnly` en Docker (sin exponer contraseñas en logs ni respuestas).
-
-### Listar servicios disponibles por gRPC Reflection
-
-```powershell
-docker run --rm --network saas-identity_default fullstorydev/grpcurl:latest -plaintext identity-api:8082 list
-```
-
-### Simular llamada de `saas-platform` para `clinica-aurora` (`PENDIENTE_ADMIN`)
-
-```powershell
-docker run --rm --network saas-identity_default fullstorydev/grpcurl:latest `
-  -plaintext `
-  -H "x-internal-service-key: <IDENTITY_PROVISIONING_SERVICE_KEY>" `
-  -d '{"tenant_id":"10000000-0000-0000-0000-000000000003","provisioning_request_id":"prov-aurora-001","clinic_slug":"clinica-aurora","clinic_name":"Unidad Clínica Aurora","admin_full_name":"Mtro. Ernesto Cárdenas","admin_email":"admin@aurora.vital.demo"}' `
-  identity-api:8082 vital.platform_identity.v1.IdentityProvisioningService/ProvisionInitialClinicAdmin
-```
-
-Repetir exactamente el mismo comando debe retornar el **mismo** `initial_admin_account_id` con `status: PROVISIONING_STATUS_READY` sin crear cuentas duplicadas; enviar otro `admin_email` con el mismo `provisioning_request_id` debe responder `FailedPrecondition`.
