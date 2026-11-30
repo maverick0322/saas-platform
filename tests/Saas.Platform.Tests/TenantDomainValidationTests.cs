@@ -29,7 +29,7 @@ public sealed class TenantDomainValidationTests
         Assert.Equal("admin.sanmateo@clinica-sintetica.test", tenant.ContactEmail);
         Assert.Equal(25, tenant.MaxActiveAccounts);
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
-        Assert.False(tenant.MayAuthenticate);
+        Assert.False(tenant.CanAuthenticateAt(FixedUtcNow));
         Assert.Equal(FixedUtcNow, tenant.CreatedAtUtc);
         Assert.Equal(FixedUtcNow, tenant.UpdatedAtUtc);
         Assert.NotEqual(Guid.Empty, tenant.ConcurrencyStamp);
@@ -178,7 +178,7 @@ public sealed class TenantDomainValidationTests
 
         Assert.False(eligible);
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
-        Assert.False(tenant.MayAuthenticate);
+        Assert.False(tenant.CanAuthenticateAt(FixedUtcNow));
         Assert.Contains(unmet, e => e.Field == nameof(TenantActivationPrerequisites.TenantDatabaseInstanceReady));
         Assert.Contains(unmet, e => e.Field == nameof(TenantActivationPrerequisites.ServiceDatabasesPrepared));
     }
@@ -237,7 +237,7 @@ public sealed class TenantDomainValidationTests
         Assert.True(eligible);
         Assert.Empty(unmet);
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
-        Assert.False(tenant.MayAuthenticate);
+        Assert.False(tenant.CanAuthenticateAt(FixedUtcNow));
     }
 
     [Theory]

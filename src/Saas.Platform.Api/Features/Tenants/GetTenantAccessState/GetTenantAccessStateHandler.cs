@@ -32,7 +32,10 @@ public sealed class GetTenantAccessStateHandler(
                     tenant.PublicId,
                     tenant.Name,
                     tenant.OperationalState,
-                    tenant.MaxActiveAccounts
+                    tenant.MaxActiveAccounts,
+                    tenant.PlanId,
+                    tenant.ValidFrom,
+                    tenant.ValidUntil
                 })
                 .SingleOrDefaultAsync(cancellationToken)
             : await tenants
@@ -43,7 +46,10 @@ public sealed class GetTenantAccessStateHandler(
                     tenant.PublicId,
                     tenant.Name,
                     tenant.OperationalState,
-                    tenant.MaxActiveAccounts
+                    tenant.MaxActiveAccounts,
+                    tenant.PlanId,
+                    tenant.ValidFrom,
+                    tenant.ValidUntil
                 })
                 .SingleOrDefaultAsync(cancellationToken);
 
@@ -57,12 +63,14 @@ public sealed class GetTenantAccessStateHandler(
             return GetTenantAccessStateResult.QuotaNotConfigured();
         }
 
-        var evaluatedAtGmt6 = timeProvider
-            .GetUtcNow()
-            .ToOffset(GmtMinus6Offset)
-            .ToString("O", CultureInfo.InvariantCulture);
-
-        var mayAuthenticate = row.OperationalState == TenantOperationalState.Activa;
+        var utcNow = timeProvider.GetUtcNow();
+        var evaluatedAtGmt6 = TenantCommercialValidityEvaluator.FormatGmtMinus6Iso(utcNow);
+        var mayAuthenticate = TenantCommercialValidityEvaluator.CanAuthenticate(
+            row.OperationalState,
+            row.PlanId,
+            row.ValidFrom,
+            row.ValidUntil,
+            utcNow);
 
         return GetTenantAccessStateResult.Found(new TenantAccessStateSnapshot(
             TenantId: row.Id,

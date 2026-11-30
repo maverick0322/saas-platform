@@ -179,7 +179,7 @@ public sealed class TenantProvisioningIntegrationTests(PostgreSqlFixture fixture
         var expected = created.Tenant!;
 
         await using var restartedContext = fixture.CreateDbContext();
-        var queryHandler = new GetTenantByIdHandler(restartedContext);
+        var queryHandler = new GetTenantByIdHandler(restartedContext, TimeProvider.System);
         var reloaded = await queryHandler.HandleAsync(new GetTenantByIdQuery(expected.Id), ct);
 
         Assert.NotNull(reloaded);
@@ -236,7 +236,7 @@ public sealed class TenantProvisioningIntegrationTests(PostgreSqlFixture fixture
         }
 
         await using var verifyContext = fixture.CreateDbContext();
-        var details = await new GetTenantByIdHandler(verifyContext).HandleAsync(new GetTenantByIdQuery(tenantId), ct);
+        var details = await new GetTenantByIdHandler(verifyContext, TimeProvider.System).HandleAsync(new GetTenantByIdQuery(tenantId), ct);
 
         Assert.NotNull(details);
         Assert.Equal(TenantOperationalState.PendienteAdmin, details.OperationalState);
@@ -481,7 +481,7 @@ public sealed class TenantProvisioningIntegrationTests(PostgreSqlFixture fixture
         Assert.Empty(await upgradedContext.Database.GetPendingMigrationsAsync(ct));
         Assert.False(upgradedContext.Database.HasPendingModelChanges());
 
-        var legacyLoaded = await new GetTenantByIdHandler(upgradedContext)
+        var legacyLoaded = await new GetTenantByIdHandler(upgradedContext, TimeProvider.System)
             .HandleAsync(new GetTenantByIdQuery(legacyTenantId), ct);
 
         Assert.NotNull(legacyLoaded);

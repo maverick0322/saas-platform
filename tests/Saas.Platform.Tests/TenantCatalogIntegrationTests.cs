@@ -81,7 +81,7 @@ public sealed class TenantCatalogIntegrationTests(PostgreSqlFixture fixture)
 
         // Recreate DbContext to verify real persistence in PostgreSQL.
         await using var readContext = fixture.CreateDbContext();
-        var queryHandler = new GetTenantByIdHandler(readContext);
+        var queryHandler = new GetTenantByIdHandler(readContext, TimeProvider.System);
 
         var loaded = await queryHandler.HandleAsync(new GetTenantByIdQuery(createdTenant.Id), ct);
 

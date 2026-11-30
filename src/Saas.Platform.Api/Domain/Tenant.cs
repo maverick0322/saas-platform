@@ -7,7 +7,17 @@ public enum TenantQuotaUpdateStatus
     Updated = 0,
     NoChange = 1,
     ValidationFailed = 2,
-    ReductionNotSupported = 3
+    ReductionNotSupported = 3,
+    ExceedsPlanLimit = 4
+}
+
+public enum TenantSubscriptionUpdateStatus
+{
+    Updated = 0,
+    NoChange = 1,
+    ValidationFailed = 2,
+    QuotaExceedsPlanLimit = 3,
+    InvalidTenantQuota = 4
 }
 
 public enum TenantStateTransitionStatus
@@ -23,7 +33,8 @@ public enum TenantReactivationStatus
     AlreadyActive = 1,
     InvalidState = 2,
     InvalidQuota = 3,
-    ProvisioningNotCompleted = 4
+    ProvisioningNotCompleted = 4,
+    CommercialValidityUnmet = 5
 }
 
 /// <summary>
@@ -75,9 +86,19 @@ public sealed partial class Tenant
 
     public int? MaxActiveAccounts { get; private set; }
 
+    public Guid? PlanId { get; private set; }
+
+    public DateOnly? ValidFrom { get; private set; }
+
+    public DateOnly? ValidUntil { get; private set; }
+
     public TenantOperationalState OperationalState { get; private set; } = TenantOperationalState.PendienteAdmin;
 
-    public bool MayAuthenticate => OperationalState == TenantOperationalState.Activa;
+    public CommercialValidityStatus EvaluateCommercialValidity(DateTimeOffset utcNow) =>
+        TenantCommercialValidityEvaluator.EvaluateStatus(PlanId, ValidFrom, ValidUntil, utcNow);
+
+    public bool CanAuthenticateAt(DateTimeOffset utcNow) =>
+        TenantCommercialValidityEvaluator.CanAuthenticate(OperationalState, PlanId, ValidFrom, ValidUntil, utcNow);
 
     public DateTimeOffset CreatedAtUtc { get; private set; }
 
@@ -456,7 +477,8 @@ public sealed partial class Tenant
         int? maxActiveAccounts,
         DateTimeOffset updatedAtUtc,
         out TenantQuotaUpdateStatus status,
-        out IReadOnlyList<TenantValidationError> errors)
+        out IReadOnlyList<TenantValidationError> errors,
+        int? planMaxActiveAccounts = null)
     {
         var validationErrors = new List<TenantValidationError>();
 
@@ -500,10 +522,106 @@ public sealed partial class Tenant
             return true;
         }
 
+        if (planMaxActiveAccounts.HasValue && maxActiveAccounts.Value > planMaxActiveAccounts.Value)
+        {
+            validationErrors.Add(new TenantValidationError(
+                nameof(MaxActiveAccounts),
+                "quota_exceeds_plan_limit",
+                $"MaxActiveAccounts ({maxActiveAccounts.Value}) cannot exceed the assigned plan capacity ({planMaxActiveAccounts.Value})."));
+            status = TenantQuotaUpdateStatus.ExceedsPlanLimit;
+            errors = validationErrors;
+            return false;
+        }
+
         MaxActiveAccounts = maxActiveAccounts.Value;
         UpdatedAtUtc = updatedAtUtc.ToUniversalTime();
         ConcurrencyStamp = Guid.NewGuid();
         status = TenantQuotaUpdateStatus.Updated;
+        errors = [];
+        return true;
+    }
+
+    public bool TryAssignCommercialConditions(
+        Plan plan,
+        DateOnly? validFrom,
+        DateOnly? validUntil,
+        DateTimeOffset updatedAtUtc,
+        out TenantSubscriptionUpdateStatus status,
+        out IReadOnlyList<TenantValidationError> errors)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+
+        var validationErrors = new List<TenantValidationError>();
+        if (validFrom is null)
+        {
+            validationErrors.Add(new TenantValidationError(
+                nameof(ValidFrom),
+                "required",
+                "ValidFrom is required."));
+        }
+
+        if (validUntil is null)
+        {
+            validationErrors.Add(new TenantValidationError(
+                nameof(ValidUntil),
+                "required",
+                "ValidUntil is required."));
+        }
+
+        if (validFrom.HasValue && validUntil.HasValue && validUntil.Value <= validFrom.Value)
+        {
+            validationErrors.Add(new TenantValidationError(
+                nameof(ValidUntil),
+                "range",
+                "ValidUntil must be strictly greater than ValidFrom."));
+        }
+
+        if (validationErrors.Count > 0)
+        {
+            status = TenantSubscriptionUpdateStatus.ValidationFailed;
+            errors = validationErrors;
+            return false;
+        }
+
+        if (MaxActiveAccounts is null or < MinMaxActiveAccounts)
+        {
+            status = TenantSubscriptionUpdateStatus.InvalidTenantQuota;
+            errors =
+            [
+                new TenantValidationError(
+                    nameof(MaxActiveAccounts),
+                    "invalid_tenant_quota",
+                    $"A positive {nameof(MaxActiveAccounts)} quota (>= {MinMaxActiveAccounts}) must be configured before assigning a plan.")
+            ];
+            return false;
+        }
+
+        if (MaxActiveAccounts.Value > plan.MaxActiveAccounts)
+        {
+            status = TenantSubscriptionUpdateStatus.QuotaExceedsPlanLimit;
+            errors =
+            [
+                new TenantValidationError(
+                    nameof(PlanId),
+                    "quota_exceeds_plan_limit",
+                    $"Current tenant quota ({MaxActiveAccounts.Value}) exceeds the selected plan capacity ({plan.MaxActiveAccounts}); automatic quota reduction is not permitted.")
+            ];
+            return false;
+        }
+
+        if (PlanId == plan.Id && ValidFrom == validFrom!.Value && ValidUntil == validUntil!.Value)
+        {
+            status = TenantSubscriptionUpdateStatus.NoChange;
+            errors = [];
+            return true;
+        }
+
+        PlanId = plan.Id;
+        ValidFrom = validFrom!.Value;
+        ValidUntil = validUntil!.Value;
+        UpdatedAtUtc = updatedAtUtc.ToUniversalTime();
+        ConcurrencyStamp = Guid.NewGuid();
+        status = TenantSubscriptionUpdateStatus.Updated;
         errors = [];
         return true;
     }
@@ -564,7 +682,14 @@ public sealed partial class Tenant
             return false;
         }
 
-        // Punto de integracion futuro PLAT-07: verificar aqui vigencia comercial de suscripcion antes de transicionar a ACTIVA.
+        var commercialValidity = EvaluateCommercialValidity(updatedAtUtc);
+        if (commercialValidity != CommercialValidityStatus.Valid)
+        {
+            status = TenantReactivationStatus.CommercialValidityUnmet;
+            failureReason = $"Tenant commercial validity is '{commercialValidity.ToCode()}'; a valid active plan and commercial validity window are required before administrative reactivation.";
+            return false;
+        }
+
         OperationalState = TenantOperationalState.Activa;
         UpdatedAtUtc = updatedAtUtc.ToUniversalTime();
         ConcurrencyStamp = Guid.NewGuid();

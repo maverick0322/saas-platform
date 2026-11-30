@@ -366,7 +366,7 @@ public sealed class Plat05cProvisioningIntegrationTests(PostgreSqlFixture fixtur
         Assert.True(finalOp.ManualInterventionRequired);
         Assert.Null(finalOp.NextAttemptAtUtc);
         Assert.Equal(DomainTenantOperationalState.PendienteAdmin, finalTenant.OperationalState);
-        Assert.False(finalTenant.MayAuthenticate);
+        Assert.False(finalTenant.CanAuthenticateAt(DateTimeOffset.UtcNow));
 
         // Verify resume-operation cannot bypass REAL_ACTIVATION_NOT_ENABLED when all 4 stages are Confirmed (PLAT-05D precondition).
         var secondResume = await new ResumeProvisioningOperationHandler(

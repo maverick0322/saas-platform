@@ -116,7 +116,7 @@ public sealed class RegisterTenantHandler(
             operation.Id,
             operation.ProvisioningRequestId);
 
-        return RegisterTenantResult.Created(TenantDetailsMapper.Map(tenant, operation));
+        return RegisterTenantResult.Created(TenantDetailsMapper.Map(tenant, operation, utcNow));
     }
 
     private void DetachTrackedEntities(Tenant tenant, TenantProvisioningOperation operation)

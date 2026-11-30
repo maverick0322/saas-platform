@@ -140,9 +140,11 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
             clock,
             ct);
 
-        // Synthetic test fixture updates operational states directly in SQL (no production API mutation route).
+        // Synthetic test fixture updates operational states and assigns a valid commercial window directly in SQL.
         await SetOperationalStateForTestAsync(dbConnectionString, active.Id, DomainState.Activa, ct);
+        await AssignValidPlanForTestAsync(dbConnectionString, active.Id, maxAccounts: 50, clock.GetUtcNow(), ct);
         await SetOperationalStateForTestAsync(dbConnectionString, suspended.Id, DomainState.Suspendida, ct);
+        await AssignValidPlanForTestAsync(dbConnectionString, suspended.Id, maxAccounts: 50, clock.GetUtcNow(), ct);
 
         await using var host = await StartGrpcApiHostAsync(dbConnectionString, clock, ct);
 
@@ -354,7 +356,7 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
         Assert.Empty(await upgradedContext.Database.GetPendingMigrationsAsync(ct));
         Assert.False(upgradedContext.Database.HasPendingModelChanges());
 
-        var details = await new GetTenantByIdHandler(upgradedContext)
+        var details = await new GetTenantByIdHandler(upgradedContext, TimeProvider.System)
             .HandleAsync(new GetTenantByIdQuery(legacyTenantId), ct);
 
         Assert.NotNull(details);
@@ -427,6 +429,40 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
         cmd.Parameters.AddWithValue("state", state.ToCode());
         cmd.Parameters.AddWithValue("id", tenantId);
         Assert.Equal(1, await cmd.ExecuteNonQueryAsync(ct));
+    }
+
+    private static async Task AssignValidPlanForTestAsync(
+        string dbConnectionString,
+        Guid tenantId,
+        int maxAccounts,
+        DateTimeOffset utcNow,
+        CancellationToken ct)
+    {
+        var planId = Guid.NewGuid();
+        var today = DateOnly.FromDateTime(utcNow.ToOffset(TimeSpan.FromHours(-6)).DateTime);
+        await using var conn = new NpgsqlConnection(dbConnectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand(
+            """
+            INSERT INTO platform.plans (id, code, name, max_active_accounts, created_at_utc)
+            VALUES (@planId, @code, @name, @max, @now);
+
+            UPDATE platform.tenants
+            SET plan_id = @planId,
+                valid_from = @validFrom,
+                valid_until = @validUntil
+            WHERE id = @tenantId;
+            """,
+            conn);
+        cmd.Parameters.AddWithValue("planId", planId);
+        cmd.Parameters.AddWithValue("code", $"plan-{planId:N}"[..20]);
+        cmd.Parameters.AddWithValue("name", "Plan Prueba gRPC");
+        cmd.Parameters.AddWithValue("max", maxAccounts);
+        cmd.Parameters.AddWithValue("now", utcNow);
+        cmd.Parameters.AddWithValue("validFrom", today.AddDays(-1));
+        cmd.Parameters.AddWithValue("validUntil", today.AddDays(30));
+        cmd.Parameters.AddWithValue("tenantId", tenantId);
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task<RunningGrpcApiHost> StartGrpcApiHostAsync(

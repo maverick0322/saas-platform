@@ -191,6 +191,51 @@ internal static class AdminProblemDetailsWriter
             "Reducing MaxActiveAccounts is not supported until active account capacity coordination with Identity is ratified.",
             "QUOTA_REDUCTION_NOT_SUPPORTED");
 
+    public static Task WritePlanNotFoundAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status404NotFound,
+            "https://vital.internal/problems/plan-not-found",
+            "Plan not found",
+            "No commercial plan was found for the specified identifier.",
+            "PLAN_NOT_FOUND");
+
+    public static Task WriteInvalidPlanIdAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status400BadRequest,
+            "https://vital.internal/problems/invalid-plan-id",
+            "Invalid plan identifier",
+            "The planId path parameter must be a non-empty valid UUID.",
+            "INVALID_PLAN_ID");
+
+    public static Task WritePlanCodeConflictAsync(HttpContext context, string code) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status409Conflict,
+            "https://vital.internal/problems/plan-code-conflict",
+            "Plan code conflict",
+            $"A commercial plan with code '{code}' already exists.",
+            "PLAN_CODE_CONFLICT");
+
+    public static Task WriteQuotaExceedsPlanLimitAsync(HttpContext context, string detail) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status409Conflict,
+            "https://vital.internal/problems/quota-exceeds-plan-limit",
+            "Quota exceeds plan limit",
+            detail,
+            "QUOTA_EXCEEDS_PLAN_LIMIT");
+
+    public static Task WriteInvalidTenantQuotaAsync(HttpContext context, string detail) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status409Conflict,
+            "https://vital.internal/problems/invalid-tenant-quota",
+            "Invalid tenant quota",
+            detail,
+            "INVALID_TENANT_QUOTA");
+
     private static Task WriteProblemAsync(
         HttpContext context,
         int statusCode,

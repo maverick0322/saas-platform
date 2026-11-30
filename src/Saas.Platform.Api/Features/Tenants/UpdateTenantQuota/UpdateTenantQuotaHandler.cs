@@ -16,7 +16,8 @@ public enum UpdateTenantQuotaStatus
     NotFound = 2,
     ValidationFailed = 3,
     ReductionNotSupported = 4,
-    ConcurrencyConflict = 5
+    ConcurrencyConflict = 5,
+    ExceedsPlanLimit = 6
 }
 
 public sealed record UpdateTenantQuotaResult(
@@ -50,15 +51,30 @@ public sealed class UpdateTenantQuotaHandler(
             return new UpdateTenantQuotaResult(UpdateTenantQuotaStatus.ConcurrencyConflict);
         }
 
+        int? planMaxActiveAccounts = null;
+        if (tenant.PlanId.HasValue)
+        {
+            var assignedPlan = await TenantLifecyclePersistence.FindPlanByIdAsync(dbContext, tenant.PlanId.Value, cancellationToken);
+            if (assignedPlan is not null)
+            {
+                planMaxActiveAccounts = assignedPlan.MaxActiveAccounts;
+            }
+        }
+
+        var nowUtc = timeProvider.GetUtcNow();
         if (!tenant.TryUpdateQuota(
                 command.MaxActiveAccounts,
-                timeProvider.GetUtcNow(),
+                nowUtc,
                 out var domainStatus,
-                out var validationErrors))
+                out var validationErrors,
+                planMaxActiveAccounts))
         {
-            var mappedStatus = domainStatus == TenantQuotaUpdateStatus.ReductionNotSupported
-                ? UpdateTenantQuotaStatus.ReductionNotSupported
-                : UpdateTenantQuotaStatus.ValidationFailed;
+            var mappedStatus = domainStatus switch
+            {
+                TenantQuotaUpdateStatus.ReductionNotSupported => UpdateTenantQuotaStatus.ReductionNotSupported,
+                TenantQuotaUpdateStatus.ExceedsPlanLimit => UpdateTenantQuotaStatus.ExceedsPlanLimit,
+                _ => UpdateTenantQuotaStatus.ValidationFailed
+            };
 
             return new UpdateTenantQuotaResult(mappedStatus, ValidationErrors: validationErrors);
         }
@@ -69,7 +85,7 @@ public sealed class UpdateTenantQuotaHandler(
             return new UpdateTenantQuotaResult(UpdateTenantQuotaStatus.ConcurrencyConflict);
         }
 
-        var details = await TenantLifecyclePersistence.LoadDetailsAsync(dbContext, tenant, cancellationToken);
+        var details = await TenantLifecyclePersistence.LoadDetailsAsync(dbContext, tenant, nowUtc, cancellationToken);
         return new UpdateTenantQuotaResult(
             changed ? UpdateTenantQuotaStatus.Updated : UpdateTenantQuotaStatus.NoChange,
             details);

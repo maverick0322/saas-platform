@@ -6,16 +6,22 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.IdentityModel.Tokens;
+using Saas.Platform.Api.Features.Bi;
+using Saas.Platform.Api.Features.Plans.CreatePlan;
+using Saas.Platform.Api.Features.Plans.GetPlanById;
+using Saas.Platform.Api.Features.Plans.ListPlans;
 using Saas.Platform.Api.Features.Provisioning;
 using Saas.Platform.Api.Features.Tenants.AdminHttp;
 using Saas.Platform.Api.Features.Tenants.GetTenantAccessState;
 using Saas.Platform.Api.Features.Tenants.GetTenantById;
+using Saas.Platform.Api.Features.Tenants.GetTenantSubscription;
 using Saas.Platform.Api.Features.Tenants.ListTenants;
 using Saas.Platform.Api.Features.Tenants.ReactivateTenant;
 using Saas.Platform.Api.Features.Tenants.RegisterTenant;
 using Saas.Platform.Api.Features.Tenants.SuspendTenant;
 using Saas.Platform.Api.Features.Tenants.UpdateTenantAdminData;
 using Saas.Platform.Api.Features.Tenants.UpdateTenantQuota;
+using Saas.Platform.Api.Features.Tenants.UpsertTenantSubscription;
 using Saas.Platform.Api.Persistence;
 
 namespace Saas.Platform.Api;
@@ -111,6 +117,13 @@ public static class PlatformHostFactory
         builder.Services.AddScoped<UpdateTenantQuotaHandler>();
         builder.Services.AddScoped<SuspendTenantHandler>();
         builder.Services.AddScoped<ReactivateTenantHandler>();
+        builder.Services.AddScoped<CreatePlanHandler>();
+        builder.Services.AddScoped<GetPlanByIdHandler>();
+        builder.Services.AddScoped<ListPlansHandler>();
+        builder.Services.AddScoped<GetTenantSubscriptionHandler>();
+        builder.Services.AddScoped<UpsertTenantSubscriptionHandler>();
+        builder.Services.AddScoped<GetTenantsByOperationalStateAggregateHandler>();
+        builder.Services.AddScoped<GetContractedCapacityAggregateHandler>();
 
         configureBuilder?.Invoke(builder);
 
@@ -170,6 +183,9 @@ public static class PlatformHostFactory
         if (adminApiOptions.Enabled)
         {
             app.MapAdminTenantEndpoints();
+            app.MapAdminPlanEndpoints();
+            app.MapAdminTenantSubscriptionEndpoints();
+            app.MapAdminBiEndpoints();
         }
 
         if (internalGrpcOptions.Enabled)

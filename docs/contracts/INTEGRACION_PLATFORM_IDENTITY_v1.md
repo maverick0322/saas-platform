@@ -67,11 +67,18 @@ Cuando `saas-platform` arranque su servicio real en `APP-00`, deberá exponer el
      - `Platform__TimeoutSeconds=3`
 2. **Seguridad y validación:**
    - Validar el header metadata `x-internal-service-key` y rechazar con `StatusCode.Unauthenticated` si no coincide.
-3. **Semántica de resolución (`GetTenantAccessStateRequest`):**
+3. **Semántica de resolución (`GetTenantAccessStateRequest`) — evolución comercial PLAT-07:**
    - Resolver `LookupCase.TenantId` (UUID de clínica) y `LookupCase.Slug` (slug en minúsculas).
    - Si no existe registro para ese `tenant_id` o `slug`, responder `StatusCode.NotFound`.
-   - Devolver `may_authenticate = true` **únicamente** cuando `state == TENANT_OPERATIONAL_STATE_ACTIVA`.
-   - Devolver `max_active_accounts` vigente del plan asignado a la clínica (`int32`, mínimo `1`).
+   - `state` representa el estado operativo del tenant (`PENDIENTE_ADMIN`, `ACTIVA`, `SUSPENDIDA`).
+   - `may_authenticate` representa la autorización efectiva de acceso correspondiente al tenant:
+     - `ACTIVA` ya **no** implica necesariamente `may_authenticate = true`.
+     - `may_authenticate = true` exige simultáneamente `state == TENANT_OPERATIONAL_STATE_ACTIVA` **y** vigencia comercial `VALID` bajo calendario **GMT-6 fijo** (`[ValidFrom, ValidUntil)`).
+     - Una clínica sin plan asignado, con vigencia futura (`NOT_STARTED`) o con vigencia vencida (`EXPIRED`) no cumple las condiciones de acceso (`may_authenticate = false`).
+     - Una clínica `SUSPENDIDA` no cumple las condiciones de acceso (`may_authenticate = false`) aunque tenga vigencia comercial válida.
+   - `max_active_accounts` representa la cuota efectiva del tenant (`int32`, mínimo `1`), no necesariamente la capacidad máxima del plan asignado.
+   - `saas-identity` conserva la responsabilidad de cuentas, sesiones y comprobación de ocupación contra `max_active_accounts`, utilizando `may_authenticate` como decisión efectiva de acceso sin inferirla únicamente de `state`.
+   - **Estado de integración:** la compatibilidad semántica con `saas-identity` derivada de PLAT-07 permanece **pendiente de aceptación y prueba coordinada** (este documento no afirma que Identity ya haya sido adaptado ni modifica el `.proto` congelado ni el transporte).
    - **Prohibido devolver** datos de facturación, teléfono/correo personal del administrador o datos clínicos.
 4. **Fallo cerrado en `saas-identity`:**
    - Ante `Unavailable`, `DeadlineExceeded` o `Unauthenticated`, `saas-identity` rechaza logins, refreshes y altas/reactivaciones de personal con HTTP `503 TENANT_STATE_UNAVAILABLE`.

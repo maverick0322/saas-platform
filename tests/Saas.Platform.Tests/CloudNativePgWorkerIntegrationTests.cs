@@ -62,9 +62,9 @@ public sealed class CloudNativePgWorkerIntegrationTests(PostgreSqlFixture fixtur
         Assert.Equal("ADAPTER_NOT_CONFIGURED", operation.LastErrorCode);
 
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
-        Assert.False(tenant.MayAuthenticate);
+        Assert.False(tenant.CanAuthenticateAt(DateTimeOffset.UtcNow));
 
-        var getHandler = new GetTenantByIdHandler(db);
+        var getHandler = new GetTenantByIdHandler(db, TimeProvider.System);
         var adminView = await getHandler.HandleAsync(new GetTenantByIdQuery(tenantId), ct);
         Assert.NotNull(adminView);
         Assert.Equal("PENDIENTE_ADMIN", adminView.OperationalStateCode);
@@ -152,7 +152,7 @@ public sealed class CloudNativePgWorkerIntegrationTests(PostgreSqlFixture fixtur
         Assert.NotNull(finalOp.InfrastructureResourceRef);
         Assert.Equal(2, finalOp.AttemptCount);
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
-        Assert.False(tenant.MayAuthenticate);
+        Assert.False(tenant.CanAuthenticateAt(DateTimeOffset.UtcNow));
     }
 
     [Fact]
@@ -307,7 +307,7 @@ public sealed class CloudNativePgWorkerIntegrationTests(PostgreSqlFixture fixtur
         Assert.NotEqual(ProvisioningStageState.Confirmed, persisted.InfrastructureStageState);
         Assert.Null(persisted.InfrastructureResourceRef);
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
-        Assert.False(tenant.MayAuthenticate);
+        Assert.False(tenant.CanAuthenticateAt(DateTimeOffset.UtcNow));
     }
 
     [Fact]
@@ -354,7 +354,7 @@ public sealed class CloudNativePgWorkerIntegrationTests(PostgreSqlFixture fixtur
         Assert.NotEqual(ProvisioningStageState.Confirmed, persisted.InfrastructureStageState);
         Assert.Null(persisted.InfrastructureResourceRef);
         Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
-        Assert.False(tenant.MayAuthenticate);
+        Assert.False(tenant.CanAuthenticateAt(DateTimeOffset.UtcNow));
     }
 
     private async Task<string> CreateMigratedIsolatedDatabaseAsync(string prefix, CancellationToken ct)
