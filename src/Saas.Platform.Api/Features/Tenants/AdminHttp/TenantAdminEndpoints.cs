@@ -15,6 +15,8 @@ namespace Saas.Platform.Api.Features.Tenants.AdminHttp;
 
 internal static class TenantAdminEndpoints
 {
+    internal const string TenantVersionResponseHeader = "X-Tenant-Version";
+    internal const string ExpectedTenantVersionRequestHeader = "X-Expected-Tenant-Version";
     private const int MaxPatchBodyBytes = 16 * 1024;
 
     private static readonly JsonReaderOptions StrictPatchJsonOptions = new()
@@ -243,8 +245,8 @@ internal static class TenantAdminEndpoints
             return;
         }
 
-        var (ifMatchValid, expectedStamp) = await TryParseIfMatchAsync(httpContext);
-        if (!ifMatchValid)
+        var (versionValid, expectedStamp) = await TryParseExpectedTenantVersionAsync(httpContext);
+        if (!versionValid)
         {
             return;
         }
@@ -356,8 +358,8 @@ internal static class TenantAdminEndpoints
             return;
         }
 
-        var (ifMatchValid, expectedStamp) = await TryParseIfMatchAsync(httpContext);
-        if (!ifMatchValid)
+        var (versionValid, expectedStamp) = await TryParseExpectedTenantVersionAsync(httpContext);
+        if (!versionValid)
         {
             return;
         }
@@ -477,8 +479,8 @@ internal static class TenantAdminEndpoints
             return;
         }
 
-        var (ifMatchValid, expectedStamp) = await TryParseIfMatchAsync(httpContext);
-        if (!ifMatchValid)
+        var (versionValid, expectedStamp) = await TryParseExpectedTenantVersionAsync(httpContext);
+        if (!versionValid)
         {
             return;
         }
@@ -577,8 +579,8 @@ internal static class TenantAdminEndpoints
             return;
         }
 
-        var (ifMatchValid, expectedStamp) = await TryParseIfMatchAsync(httpContext);
-        if (!ifMatchValid)
+        var (versionValid, expectedStamp) = await TryParseExpectedTenantVersionAsync(httpContext);
+        if (!versionValid)
         {
             return;
         }
@@ -690,29 +692,31 @@ internal static class TenantAdminEndpoints
         return parsedTenantId;
     }
 
-    private static async Task<(bool Valid, Guid? ExpectedStamp)> TryParseIfMatchAsync(HttpContext httpContext)
+    private static async Task<(bool Valid, Guid ExpectedStamp)> TryParseExpectedTenantVersionAsync(HttpContext httpContext)
     {
-        if (!httpContext.Request.Headers.TryGetValue("If-Match", out var values))
+        if (!httpContext.Request.Headers.TryGetValue(ExpectedTenantVersionRequestHeader, out var values))
         {
-            return (true, null);
+            await AdminProblemDetailsWriter.WriteMissingTenantVersionAsync(httpContext);
+            return (false, Guid.Empty);
         }
 
         if (values.Count != 1)
         {
-            await AdminProblemDetailsWriter.WriteInvalidIfMatchAsync(httpContext);
-            return (false, null);
+            await AdminProblemDetailsWriter.WriteInvalidTenantVersionAsync(httpContext);
+            return (false, Guid.Empty);
         }
 
         var raw = values[0]?.Trim();
-        if (string.IsNullOrEmpty(raw)
-            || raw.Length < 3
-            || raw[0] != '"'
-            || raw[^1] != '"'
-            || !Guid.TryParse(raw[1..^1], out var parsedStamp)
-            || parsedStamp == Guid.Empty)
+        if (string.IsNullOrEmpty(raw))
         {
-            await AdminProblemDetailsWriter.WriteInvalidIfMatchAsync(httpContext);
-            return (false, null);
+            await AdminProblemDetailsWriter.WriteMissingTenantVersionAsync(httpContext);
+            return (false, Guid.Empty);
+        }
+
+        if (!Guid.TryParseExact(raw, "D", out var parsedStamp) || parsedStamp == Guid.Empty)
+        {
+            await AdminProblemDetailsWriter.WriteInvalidTenantVersionAsync(httpContext);
+            return (false, Guid.Empty);
         }
 
         return (true, parsedStamp);
@@ -772,7 +776,7 @@ internal static class TenantAdminEndpoints
         httpContext.Response.StatusCode = statusCode;
         if (details.ConcurrencyStamp != Guid.Empty)
         {
-            httpContext.Response.Headers.ETag = $"\"{details.ConcurrencyStamp:D}\"";
+            httpContext.Response.Headers[TenantVersionResponseHeader] = details.ConcurrencyStamp.ToString("D");
         }
 
         await httpContext.Response.WriteAsJsonAsync(

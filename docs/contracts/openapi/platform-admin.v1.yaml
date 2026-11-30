@@ -21,8 +21,9 @@ info:
       verificacion sincrona de vigencia y rol contra GET /v1/auth/me de saas-identity (mismo sub,
       active=true, tenantId=null, role=SUPER_ADMIN) en mutaciones sensibles (`POST /v1/tenants`, `PATCH`, `PUT /quota`,
       `POST /suspend`, `POST /reactivate`), con timeout corto configurable y fallo cerrado (`503`).
-    - Concurrencia optimista mediante cabecera estandar `ETag` en respuestas de detalle/mutacion y cabecera opcional
-      `If-Match` en mutaciones de ciclo de vida.
+    - Concurrencia optimista administrativa mediante cabecera de respuesta `X-Tenant-Version` (UUID de `ConcurrencyStamp`
+      emitido en alta, consulta de detalle y mutaciones) y cabecera obligatoria `X-Expected-Tenant-Version` en las cuatro
+      mutaciones de ciclo de vida (`PATCH`, `PUT /quota`, `POST /suspend`, `POST /reactivate`), sin exigirse en `POST /v1/tenants`.
     - Toda respuesta 401 Unauthorized incluye cabecera WWW-Authenticate: Bearer.
 servers:
   - url: http://127.0.0.1:8080
@@ -74,6 +75,8 @@ paths:
           headers:
             Location:
               $ref: '#/components/headers/Location'
+            X-Tenant-Version:
+              $ref: '#/components/headers/TenantVersion'
           content:
             application/json:
               schema:
@@ -223,8 +226,8 @@ paths:
         '200':
           description: Detalle administrativo de la clinica encontrada.
           headers:
-            ETag:
-              $ref: '#/components/headers/ETag'
+            X-Tenant-Version:
+              $ref: '#/components/headers/TenantVersion'
           content:
             application/json:
               schema:
@@ -295,11 +298,11 @@ paths:
         Semantica de campos en PATCH:
         - Campo omitido: conserva el valor persistido actual.
         - Campo explicito `null`, vacio, duplicado o no permitido: rechazado con `400 VALIDATION_ERROR` / `INVALID_REQUEST_BODY`.
-        - Solicitud sin cambios efectivos: devuelve `200 OK` conservando `updatedAtUtc` y `ETag`.
+        - Solicitud sin cambios efectivos: devuelve `200 OK` conservando `updatedAtUtc` y `X-Tenant-Version`.
       operationId: updateTenantAdminData
       parameters:
         - $ref: '#/components/parameters/TenantIdPath'
-        - $ref: '#/components/parameters/IfMatchOptional'
+        - $ref: '#/components/parameters/ExpectedTenantVersionRequired'
       requestBody:
         required: true
         content:
@@ -310,8 +313,8 @@ paths:
         '200':
           description: Datos administrativos actualizados (o sin cambios efectivos).
           headers:
-            ETag:
-              $ref: '#/components/headers/ETag'
+            X-Tenant-Version:
+              $ref: '#/components/headers/TenantVersion'
           content:
             application/json:
               schema:
@@ -341,7 +344,7 @@ paths:
       operationId: updateTenantQuota
       parameters:
         - $ref: '#/components/parameters/TenantIdPath'
-        - $ref: '#/components/parameters/IfMatchOptional'
+        - $ref: '#/components/parameters/ExpectedTenantVersionRequired'
       requestBody:
         required: true
         content:
@@ -352,8 +355,8 @@ paths:
         '200':
           description: Cuota actualizada o sin cambios.
           headers:
-            ETag:
-              $ref: '#/components/headers/ETag'
+            X-Tenant-Version:
+              $ref: '#/components/headers/TenantVersion'
           content:
             application/json:
               schema:
@@ -384,19 +387,23 @@ paths:
       operationId: suspendTenant
       parameters:
         - $ref: '#/components/parameters/TenantIdPath'
-        - $ref: '#/components/parameters/IfMatchOptional'
+        - $ref: '#/components/parameters/ExpectedTenantVersionRequired'
       responses:
         '200':
           description: Clinica suspendida o ya suspendida.
           headers:
-            ETag:
-              $ref: '#/components/headers/ETag'
+            X-Tenant-Version:
+              $ref: '#/components/headers/TenantVersion'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/TenantDetailsResponse'
         '400':
-          $ref: '#/components/responses/InvalidTenantIdBadRequest'
+          description: Identificador invalido o cabecera `X-Expected-Tenant-Version` ausente (`MISSING_TENANT_VERSION`) o malformada (`INVALID_TENANT_VERSION`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -419,19 +426,23 @@ paths:
       operationId: reactivateTenant
       parameters:
         - $ref: '#/components/parameters/TenantIdPath'
-        - $ref: '#/components/parameters/IfMatchOptional'
+        - $ref: '#/components/parameters/ExpectedTenantVersionRequired'
       responses:
         '200':
           description: Clinica reactivada o ya activa.
           headers:
-            ETag:
-              $ref: '#/components/headers/ETag'
+            X-Tenant-Version:
+              $ref: '#/components/headers/TenantVersion'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/TenantDetailsResponse'
         '400':
-          $ref: '#/components/responses/InvalidTenantIdBadRequest'
+          description: Identificador invalido o cabecera `X-Expected-Tenant-Version` ausente (`MISSING_TENANT_VERSION`) o malformada (`INVALID_TENANT_VERSION`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -460,12 +471,13 @@ components:
       schema:
         type: string
         example: /v1/tenants/019abc12-3456-7000-8000-000000000101
-    ETag:
-      description: Token fuerte opaco de concurrencia optimista derivado de `ConcurrencyStamp`.
+    TenantVersion:
+      description: Token de version administrativa (UUID de `Tenant.ConcurrencyStamp`) devuelto en `X-Tenant-Version`.
       required: false
       schema:
         type: string
-        example: '"019abc12-3456-7000-8000-000000000999"'
+        format: uuid
+        example: 019abc12-3456-7000-8000-000000000999
     WwwAuthenticate:
       description: Desafio Bearer devuelto en toda respuesta 401 Unauthorized sin detalles internos.
       required: true
@@ -481,14 +493,15 @@ components:
       schema:
         type: string
         format: uuid
-    IfMatchOptional:
-      name: If-Match
+    ExpectedTenantVersionRequired:
+      name: X-Expected-Tenant-Version
       in: header
-      required: false
-      description: Token fuerte entre comillas dobles (`"<uuid>"`) obtenido desde `ETag` para proteger contra actualizaciones obsoletas.
+      required: true
+      description: UUID canonico vigente obtenido desde `X-Tenant-Version` para evitar actualizaciones basadas en representaciones obsoletas.
       schema:
         type: string
-        example: '"019abc12-3456-7000-8000-000000000999"'
+        format: uuid
+        example: 019abc12-3456-7000-8000-000000000999
   schemas:
     TenantOperationalState:
       type: string
@@ -1040,7 +1053,7 @@ components:
                 code: SERVICE_UNAVAILABLE
                 traceId: 00-7e3f1a9b2c4d5e6f7a8b9c0d1e2f3a4b-6666666666666666-00
     ConcurrencyConflict:
-      description: El registro fue modificado concurrentemente o el token `If-Match` no coincide.
+      description: El registro fue modificado concurrentemente o el valor de `X-Expected-Tenant-Version` no coincide con el `ConcurrencyStamp` vigente.
       content:
         application/problem+json:
           schema:
@@ -1051,7 +1064,7 @@ components:
                 type: https://vital.internal/problems/concurrency-conflict
                 title: Concurrency conflict
                 status: 409
-                detail: The tenant record was modified concurrently; retrieve the latest representation and retry with the current ETag.
+                detail: The tenant record was modified concurrently; retrieve the latest representation and retry with the current X-Tenant-Version in X-Expected-Tenant-Version.
                 instance: /v1/tenants/019abc12-3456-7000-8000-000000000101
                 code: CONCURRENCY_CONFLICT
                 traceId: 00-7e3f1a9b2c4d5e6f7a8b9c0d1e2f3a4b-9999999999999991-00

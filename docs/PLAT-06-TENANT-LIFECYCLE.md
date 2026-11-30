@@ -17,14 +17,14 @@ Se completaron las capacidades administrativas posteriores al registro sin ampli
 
 Se añadieron los métodos y resultados explícitos:
 
-- `TryUpdateAdministrativeData(string name, string contactEmail, DateTimeOffset updatedAtUtc)` (`TenantQuotaUpdateStatus` / resultado de actualización):
-  - Actualiza `Name` y `ContactEmail` validando invariantes de longitud/formato, manteniendo intactos `OperationalState`, `MaxActiveAccounts` y la operación de aprovisionamiento; evita mutaciones cuando no existen cambios reales (no-op).
-- `TryUpdateQuota(int? maxActiveAccounts, DateTimeOffset updatedAtUtc)` (`TenantQuotaUpdateStatus`):
+- `bool TryUpdateAdministrativeData(bool hasName, string? name, bool hasContactEmail, string? contactEmail, DateTimeOffset updatedAtUtc, out bool changed, out IReadOnlyList<TenantValidationError> errors)`:
+  - Actualiza `Name` y `ContactEmail` validando invariantes de longitud/formato, manteniendo intactos `OperationalState`, `MaxActiveAccounts` y la operación de aprovisionamiento; evita mutaciones cuando no existen cambios reales (`changed == false`, sin rotar `ConcurrencyStamp`).
+- `bool TryUpdateQuota(int? maxActiveAccounts, DateTimeOffset updatedAtUtc, out TenantQuotaUpdateStatus status, out IReadOnlyList<TenantValidationError> errors)`:
   - Exige valor válido (`>= 1` conforme a la restricción CHECK de PostgreSQL `max_active_accounts >= 1`).
   - Permite establecer cuota cuando es `null` o incrementarla, trata el mismo valor como no-op idempotente y rechaza cualquier reducción (`QUOTA_REDUCTION_NOT_SUPPORTED`).
-- `TrySuspend(DateTimeOffset updatedAtUtc)` (`TenantStateTransitionStatus`):
+- `bool TrySuspend(DateTimeOffset updatedAtUtc, out TenantStateTransitionStatus status)`:
   - Transiciona `ACTIVA -> SUSPENDIDA`, resulta idempotente si ya está en `SUSPENDIDA` y rechaza `PENDIENTE_ADMIN`.
-- `TryReactivate(bool hasCompletedInitialProvisioning, DateTimeOffset updatedAtUtc)` (`TenantReactivationStatus`):
+- `bool TryReactivate(TenantProvisioningOperation? initialProvisioningOperation, DateTimeOffset updatedAtUtc, out TenantReactivationStatus status, out string? failureReason)`:
   - Transiciona `SUSPENDIDA -> ACTIVA`, resulta idempotente si ya está en `ACTIVA` y rechaza `PENDIENTE_ADMIN`, cuota inválida o ausencia de aprovisionamiento inicial completado y coherente (`HasCoherentCompletedInitialProvisioning`).
   - Se reutiliza `ValidateDurableProvisioningEvidence` como verificación compartida de evidencia durable de aprovisionamiento.
   - Incluye el punto de extensión documentado para la futura validación de vigencia comercial de `PLAT-07` sin adelantarse a dicho incremento.
@@ -54,19 +54,21 @@ Contrato actualizado en `docs/contracts/openapi/platform-admin.v1.yaml` e implem
 | Suspender clínica | `POST /v1/tenants/{tenantId}/suspend` | `ACTIVA -> SUSPENDIDA`; idempotente en `SUSPENDIDA`; `409` en `PENDIENTE_ADMIN`. |
 | Reactivar clínica | `POST /v1/tenants/{tenantId}/reactivate` | `SUSPENDIDA -> ACTIVA`; idempotente en `ACTIVA`; `409` en `PENDIENTE_ADMIN` o si falta aprovisionamiento inicial completado/cuota válida. |
 
-### Concurrencia optimista (`ETag` / `If-Match`)
+### Concurrencia optimista administrativa (`X-Tenant-Version` / `X-Expected-Tenant-Version`)
 
-- Las respuestas de `POST /v1/tenants`, `GET /v1/tenants/{tenantId}` y los cuatro endpoints de ciclo de vida emiten el encabezado HTTP `ETag` derivado de `ConcurrencyStamp` (`"<uuid:D>"`).
+- Las respuestas de `POST /v1/tenants`, `GET /v1/tenants/{tenantId}` y los cuatro endpoints de ciclo de vida emiten el encabezado HTTP `X-Tenant-Version` con el UUID canónico de `Tenant.ConcurrencyStamp` (`Guid` en formato `D`).
+- Se eligió `X-Tenant-Version` / `X-Expected-Tenant-Version` en lugar de `ETag` / `If-Match` porque la respuesta de detalle incluye `initialProvisioning` (operación que puede evolucionar independientemente), mientras que la versión administrativa representa exclusivamente `Tenant.ConcurrencyStamp`. No se mantienen dos mecanismos paralelos.
 - `concurrencyStamp` **no** se expone en el cuerpo JSON para respetar la política vigente de prohibición de campos internos en las respuestas administrativas.
-- Las cuatro mutaciones aceptan opcionalmente el encabezado `If-Match`:
-  - Sintaxis inválida → `400 INVALID_IF_MATCH`.
-  - Token obsoleto o conflicto concurrente de escritura → `409 CONCURRENCY_CONFLICT`.
+- Las cuatro mutaciones de ciclo de vida (`PATCH /v1/tenants/{tenantId}`, `PUT /v1/tenants/{tenantId}/quota`, `POST /v1/tenants/{tenantId}/suspend`, `POST /v1/tenants/{tenantId}/reactivate`) **exigen** el encabezado `X-Expected-Tenant-Version` (no se exige al registrar una clínica nueva en `POST /v1/tenants`):
+  - Ausente o vacío → `400 MISSING_TENANT_VERSION`.
+  - Formato distinto de UUID canónico, múltiple o `Guid.Empty` → `400 INVALID_TENANT_VERSION`.
+  - Token obsoleto o conflicto concurrente de escritura (respaldado por el token de concurrencia de EF Core en PostgreSQL) → `409 CONCURRENCY_CONFLICT`.
 
 ### Autenticación, autorización fail-closed y auditoría estructurada
 
 - Todos los endpoints de mutación exigen JWT válido emitido bajo las reglas estrictas de `AdminIdentityClaimsValidator` con rol `SUPER_ADMIN` (`401` ante token/claims inválidos o rol desconocido; `403` ante roles cerrados de clínica `ADMIN_CLINICA`, `ESPECIALISTA`, `AUXILIAR`) y verificación síncrona fail-closed contra Identity mediante `IIdentityAccountVerifier.VerifySuperAdminAsync` antes de tocar PostgreSQL (`503` si Identity falla/no responde o devuelve datos inconsistentes, `403` si `active = false` o el rol confirmado no es `SUPER_ADMIN`).
 - Cada mutación emite registro de auditoría estructurado con `OperationType`, `Outcome`, `ActorSubjectId`, `TenantId`, cambios aplicados, `TimestampUtc` y `TraceId`, sin registrar JWT, secretos ni cuerpos crudos.
-- **Distinción explícita de auditoría:** PLAT-06 implementa auditoría mediante **logs estructurados**, sin añadir una tabla durable consultable en base de datos ni modificar migraciones; si en el futuro se requiere pista durable en PostgreSQL, deberá abordarse en un incremento dedicado con su propia migración.
+- **Distinción explícita de auditoría:** la auditoría mediante **logs estructurados** no equivale a una pista durable y transaccional en base de datos; PLAT-06 no añade tablas ni migraciones de auditoría. Si en el futuro se requiere pista durable y transaccional en PostgreSQL, deberá abordarse en un incremento dedicado con su propia migración.
 
 ---
 
@@ -78,13 +80,11 @@ Contrato actualizado en `docs/contracts/openapi/platform-admin.v1.yaml` e implem
 
 ---
 
-## 4. Verificaciones observadas
+## 4. Verificaciones observadas (`PLAT-06-FIX`)
 
 - **Compilación Release (.NET 10 SDK `mcr.microsoft.com/dotnet/sdk:10.0.402-noble`):**
   - `dotnet build Saas.Platform.sln --configuration Release --no-restore` → `Build succeeded. 0 Warning(s), 0 Error(s)`.
 - **Suite automatizada (`dotnet test Saas.Platform.sln --configuration Release --no-build --verbosity minimal`):**
-  - Resultado: **`Passed! - Failed: 0, Passed: 279, Skipped: 0, Total: 279, Duration: 22 s`** (271 pruebas heredadas + 8 pruebas nuevas de dominio e integración sobre PostgreSQL 17 real, HTTP y Kestrel gRPC en [TenantDomainValidationTests.cs](file:///c:/Users/meler/saas-vital/saas-platform/tests/Saas.Platform.Tests/TenantDomainValidationTests.cs) y [Plat06TenantLifecycleIntegrationTests.cs](file:///c:/Users/meler/saas-vital/saas-platform/tests/Saas.Platform.Tests/Plat06TenantLifecycleIntegrationTests.cs)).
-- **Imagen y sondas Docker (`docker build -t saas-platform:plat-06-check .` + contenedor `Api` con opciones seguras por defecto):**
-  - `GET /health/live` → HTTP `200` (`{"status":"Healthy","service":"saas-platform","probe":"live","scope":"process-only"}`).
-  - `GET /health/ready` → HTTP `200` (`{"status":"Healthy","service":"saas-platform","probe":"ready","scope":"process-only"}`).
-  - Contenedor e imagen temporal eliminados tras la comprobación.
+  - Resultado: **`Passed! - Failed: 0, Passed: 280, Skipped: 0, Total: 280, Duration: 20 s`** (271 pruebas heredadas + 9 pruebas de dominio e integración sobre PostgreSQL 17 real, HTTP y Kestrel gRPC en [TenantDomainValidationTests.cs](file:///c:/Users/meler/saas-vital/saas-platform/tests/Saas.Platform.Tests/TenantDomainValidationTests.cs) y [Plat06TenantLifecycleIntegrationTests.cs](file:///c:/Users/meler/saas-vital/saas-platform/tests/Saas.Platform.Tests/Plat06TenantLifecycleIntegrationTests.cs), incluyendo concurrencia simultánea con dos contextos `PlatformDbContext`).
+- **Imagen Docker (`docker build -t saas-platform:plat-06-fix-check .`):**
+  - Construcción satisfactoria (imagen temporal eliminada tras la comprobación).

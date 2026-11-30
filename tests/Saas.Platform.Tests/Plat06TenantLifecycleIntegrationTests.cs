@@ -56,11 +56,13 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
 
         await using var host = await StartLifecycleHostAsync(dbConn, identityStub, ct);
 
-        // 1. Consulta inicial entrega ETag coincidente con ConcurrencyStamp
+        // 1. Consulta inicial entrega X-Tenant-Version coincidente con ConcurrencyStamp (sin ETag ni concurrencyStamp JSON)
         using var getInitial = await SendGetAsync(host.HttpClient, $"/v1/tenants/{seeded.TenantId:D}", jwt, ct);
         Assert.Equal(HttpStatusCode.OK, getInitial.StatusCode);
-        var initialEtag = getInitial.Headers.ETag?.ToString();
-        Assert.False(string.IsNullOrWhiteSpace(initialEtag));
+        Assert.False(getInitial.Headers.Contains("ETag"));
+        var initialVersion = GetTenantVersionHeader(getInitial);
+        var getInitialBody = await getInitial.Content.ReadAsStringAsync(ct);
+        Assert.DoesNotContain("concurrencyStamp", getInitialBody, StringComparison.OrdinalIgnoreCase);
 
         // 2. PATCH parcial (solo name), omitiendo contactEmail
         using var patchName = await SendJsonAsync(
@@ -70,12 +72,12 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             """{"name":"  Clínica Vida Renovada  "}""",
             jwt,
             ct,
-            ifMatch: initialEtag);
+            expectedVersion: initialVersion);
 
         Assert.Equal(HttpStatusCode.OK, patchName.StatusCode);
-        var updatedEtag = patchName.Headers.ETag?.ToString();
-        Assert.NotNull(updatedEtag);
-        Assert.NotEqual(initialEtag, updatedEtag);
+        Assert.False(patchName.Headers.Contains("ETag"));
+        var updatedVersion = GetTenantVersionHeader(patchName);
+        Assert.NotEqual(initialVersion, updatedVersion);
 
         var bodyAfterName = await patchName.Content.ReadAsStringAsync(ct);
         using var docName = JsonDocument.Parse(bodyAfterName);
@@ -93,14 +95,13 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             """{"contactEmail":"  GERENCIA@Vida-Renovada.Test  "}""",
             jwt,
             ct,
-            ifMatch: updatedEtag);
+            expectedVersion: updatedVersion);
         Assert.Equal(HttpStatusCode.OK, patchEmail.StatusCode);
 
-        var etagAfterEmail = patchEmail.Headers.ETag?.ToString();
-        Assert.NotNull(etagAfterEmail);
-        Assert.NotEqual(updatedEtag, etagAfterEmail);
+        var versionAfterEmail = GetTenantVersionHeader(patchEmail);
+        Assert.NotEqual(updatedVersion, versionAfterEmail);
 
-        // 4. Repetición sin cambios efectivos no rota ETag ni UpdatedAtUtc
+        // 4. Repetición sin cambios efectivos no rota X-Tenant-Version ni UpdatedAtUtc
         var bodyAfterEmail = await patchEmail.Content.ReadAsStringAsync(ct);
         using var docEmail = JsonDocument.Parse(bodyAfterEmail);
         var updatedAtBeforeNoOp = docEmail.RootElement.GetProperty("updatedAtUtc").GetString();
@@ -112,9 +113,9 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             """{"name":"Clínica Vida Renovada","contactEmail":"gerencia@vida-renovada.test"}""",
             jwt,
             ct,
-            ifMatch: etagAfterEmail);
+            expectedVersion: versionAfterEmail);
         Assert.Equal(HttpStatusCode.OK, noOpPatch.StatusCode);
-        Assert.Equal(etagAfterEmail, noOpPatch.Headers.ETag?.ToString());
+        Assert.Equal(versionAfterEmail, GetTenantVersionHeader(noOpPatch));
         using var noOpDoc = JsonDocument.Parse(await noOpPatch.Content.ReadAsStringAsync(ct));
         Assert.Equal(updatedAtBeforeNoOp, noOpDoc.RootElement.GetProperty("updatedAtUtc").GetString());
 
@@ -137,7 +138,14 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             """{"name":"Clínica Uno","name":"Clínica Dos"}"""
         })
         {
-            using var badResp = await SendJsonAsync(host.HttpClient, HttpMethod.Patch, $"/v1/tenants/{seeded.TenantId:D}", badPayload, jwt, ct);
+            using var badResp = await SendJsonAsync(
+                host.HttpClient,
+                HttpMethod.Patch,
+                $"/v1/tenants/{seeded.TenantId:D}",
+                badPayload,
+                jwt,
+                ct,
+                expectedVersion: versionAfterEmail);
             Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
         }
     }
@@ -156,6 +164,11 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
 
         await using var host = await StartLifecycleHostAsync(dbConn, CreateActiveSuperAdminStub(subjectId), ct);
 
+        using var getActive = await SendGetAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}", jwt, ct);
+        var activeVersion = GetTenantVersionHeader(getActive);
+        using var getLegacy = await SendGetAsync(host.HttpClient, $"/v1/tenants/{legacyNullQuotaId:D}", jwt, ct);
+        var legacyVersion = GetTenantVersionHeader(getLegacy);
+
         // 1. Aumento válido -> 200 y reflejado en GET + gRPC
         using var incResp = await SendJsonAsync(
             host.HttpClient,
@@ -163,25 +176,28 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             $"/v1/tenants/{active.TenantId:D}/quota",
             """{"maxActiveAccounts":35}""",
             jwt,
-            ct);
+            ct,
+            expectedVersion: activeVersion);
         Assert.Equal(HttpStatusCode.OK, incResp.StatusCode);
-        var incEtag = incResp.Headers.ETag?.ToString();
+        var incVersion = GetTenantVersionHeader(incResp);
+        Assert.NotEqual(activeVersion, incVersion);
         using var incDoc = JsonDocument.Parse(await incResp.Content.ReadAsStringAsync(ct));
         Assert.Equal(35, incDoc.RootElement.GetProperty("maxActiveAccounts").GetInt32());
 
         var grpcState = await host.CallGrpcAsync(new GetTenantAccessStateRequest { TenantId = active.TenantId.ToString("D") }, ct);
         Assert.Equal(35, grpcState.MaxActiveAccounts);
 
-        // 2. Mismo valor -> 200 sin cambios
+        // 2. Mismo valor -> 200 sin cambios ni rotación de X-Tenant-Version
         using var sameResp = await SendJsonAsync(
             host.HttpClient,
             HttpMethod.Put,
             $"/v1/tenants/{active.TenantId:D}/quota",
             """{"maxActiveAccounts":35}""",
             jwt,
-            ct);
+            ct,
+            expectedVersion: incVersion);
         Assert.Equal(HttpStatusCode.OK, sameResp.StatusCode);
-        Assert.Equal(incEtag, sameResp.Headers.ETag?.ToString());
+        Assert.Equal(incVersion, GetTenantVersionHeader(sameResp));
 
         // 3. Reducción rechazada con 422 QUOTA_REDUCTION_NOT_SUPPORTED
         using var reduceResp = await SendJsonAsync(
@@ -190,7 +206,8 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             $"/v1/tenants/{active.TenantId:D}/quota",
             """{"maxActiveAccounts":20}""",
             jwt,
-            ct);
+            ct,
+            expectedVersion: incVersion);
         Assert.Equal(HttpStatusCode.UnprocessableEntity, reduceResp.StatusCode);
         using var reduceDoc = JsonDocument.Parse(await reduceResp.Content.ReadAsStringAsync(ct));
         Assert.Equal("QUOTA_REDUCTION_NOT_SUPPORTED", reduceDoc.RootElement.GetProperty("code").GetString());
@@ -198,7 +215,14 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
         // 4. Cuota cero / negativa / nula -> 400
         foreach (var badQuota in new[] { """{"maxActiveAccounts":0}""", """{"maxActiveAccounts":-5}""", """{"maxActiveAccounts":null}""" })
         {
-            using var badResp = await SendJsonAsync(host.HttpClient, HttpMethod.Put, $"/v1/tenants/{active.TenantId:D}/quota", badQuota, jwt, ct);
+            using var badResp = await SendJsonAsync(
+                host.HttpClient,
+                HttpMethod.Put,
+                $"/v1/tenants/{active.TenantId:D}/quota",
+                badQuota,
+                jwt,
+                ct,
+                expectedVersion: incVersion);
             Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
         }
 
@@ -209,7 +233,8 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             $"/v1/tenants/{legacyNullQuotaId:D}/quota",
             """{"maxActiveAccounts":8}""",
             jwt,
-            ct);
+            ct,
+            expectedVersion: legacyVersion);
         Assert.Equal(HttpStatusCode.OK, legacyResp.StatusCode);
         using var legacyDoc = JsonDocument.Parse(await legacyResp.Content.ReadAsStringAsync(ct));
         Assert.Equal(8, legacyDoc.RootElement.GetProperty("maxActiveAccounts").GetInt32());
@@ -229,26 +254,32 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
 
         await using var host = await StartLifecycleHostAsync(dbConn, CreateActiveSuperAdminStub(subjectId), ct);
 
+        using var getActive = await SendGetAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}", jwt, ct);
+        var activeVersion = GetTenantVersionHeader(getActive);
+        using var getPending = await SendGetAsync(host.HttpClient, $"/v1/tenants/{pending.TenantId:D}", jwt, ct);
+        var pendingVersion = GetTenantVersionHeader(getPending);
+
         // 1. Suspender o reactivar PENDIENTE_ADMIN rechazado con 409 (sin omitir aprovisionamiento)
-        using var pendSuspend = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{pending.TenantId:D}/suspend", jwt, ct);
+        using var pendSuspend = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{pending.TenantId:D}/suspend", jwt, ct, expectedVersion: pendingVersion);
         Assert.Equal(HttpStatusCode.Conflict, pendSuspend.StatusCode);
 
-        using var pendReactivate = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{pending.TenantId:D}/reactivate", jwt, ct);
+        using var pendReactivate = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{pending.TenantId:D}/reactivate", jwt, ct, expectedVersion: pendingVersion);
         Assert.Equal(HttpStatusCode.Conflict, pendReactivate.StatusCode);
 
         // 2. ACTIVA -> SUSPENDIDA
-        using var suspendResp = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/suspend", jwt, ct);
+        using var suspendResp = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/suspend", jwt, ct, expectedVersion: activeVersion);
         Assert.Equal(HttpStatusCode.OK, suspendResp.StatusCode);
-        var suspendedEtag = suspendResp.Headers.ETag?.ToString();
+        var suspendedVersion = GetTenantVersionHeader(suspendResp);
+        Assert.NotEqual(activeVersion, suspendedVersion);
         using var suspendDoc = JsonDocument.Parse(await suspendResp.Content.ReadAsStringAsync(ct));
         Assert.Equal("SUSPENDIDA", suspendDoc.RootElement.GetProperty("operationalState").GetString());
         Assert.False(suspendDoc.RootElement.GetProperty("mayAuthenticate").GetBoolean());
         var suspendedUpdatedAt = suspendDoc.RootElement.GetProperty("updatedAtUtc").GetString();
 
-        // Idempotente sobre SUSPENDIDA sin mutar timestamps ni ETag
-        using var repeatSuspend = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/suspend", jwt, ct);
+        // Idempotente sobre SUSPENDIDA sin mutar timestamps ni X-Tenant-Version
+        using var repeatSuspend = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/suspend", jwt, ct, expectedVersion: suspendedVersion);
         Assert.Equal(HttpStatusCode.OK, repeatSuspend.StatusCode);
-        Assert.Equal(suspendedEtag, repeatSuspend.Headers.ETag?.ToString());
+        Assert.Equal(suspendedVersion, GetTenantVersionHeader(repeatSuspend));
         using var repeatSuspendDoc = JsonDocument.Parse(await repeatSuspend.Content.ReadAsStringAsync(ct));
         Assert.Equal(suspendedUpdatedAt, repeatSuspendDoc.RootElement.GetProperty("updatedAtUtc").GetString());
 
@@ -266,17 +297,18 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
         Assert.False(activeItemInList.GetProperty("mayAuthenticate").GetBoolean());
 
         // 3. SUSPENDIDA -> ACTIVA via POST /reactivate
-        using var reactivateResp = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/reactivate", jwt, ct, ifMatch: suspendedEtag);
+        using var reactivateResp = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/reactivate", jwt, ct, expectedVersion: suspendedVersion);
         Assert.Equal(HttpStatusCode.OK, reactivateResp.StatusCode);
-        var activeEtag = reactivateResp.Headers.ETag?.ToString();
+        var reactivatedVersion = GetTenantVersionHeader(reactivateResp);
+        Assert.NotEqual(suspendedVersion, reactivatedVersion);
         using var reactDoc = JsonDocument.Parse(await reactivateResp.Content.ReadAsStringAsync(ct));
         Assert.Equal("ACTIVA", reactDoc.RootElement.GetProperty("operationalState").GetString());
         Assert.True(reactDoc.RootElement.GetProperty("mayAuthenticate").GetBoolean());
 
-        // Idempotente sobre ACTIVA
-        using var repeatReactivate = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/reactivate", jwt, ct);
+        // Idempotente sobre ACTIVA sin rotar X-Tenant-Version
+        using var repeatReactivate = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/reactivate", jwt, ct, expectedVersion: reactivatedVersion);
         Assert.Equal(HttpStatusCode.OK, repeatReactivate.StatusCode);
-        Assert.Equal(activeEtag, repeatReactivate.Headers.ETag?.ToString());
+        Assert.Equal(reactivatedVersion, GetTenantVersionHeader(repeatReactivate));
 
         var grpcActive = await host.CallGrpcAsync(new GetTenantAccessStateRequest { Slug = "clinica-life-act" }, ct);
         Assert.Equal(ProtoOperationalState.Activa, grpcActive.State);
@@ -295,7 +327,9 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             Assert.Equal(1, await cmd.ExecuteNonQueryAsync(ct));
         }
 
-        using var corruptReactivate = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{legacySuspendedId:D}/reactivate", jwt, ct);
+        using var getLegacySuspended = await SendGetAsync(host.HttpClient, $"/v1/tenants/{legacySuspendedId:D}", jwt, ct);
+        var legacySuspendedVersion = GetTenantVersionHeader(getLegacySuspended);
+        using var corruptReactivate = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{legacySuspendedId:D}/reactivate", jwt, ct, expectedVersion: legacySuspendedVersion);
         Assert.Equal(HttpStatusCode.Conflict, corruptReactivate.StatusCode);
         using var corruptDoc = JsonDocument.Parse(await corruptReactivate.Content.ReadAsStringAsync(ct));
         Assert.Equal("TENANT_REACTIVATION_PREREQUISITE_UNMET", corruptDoc.RootElement.GetProperty("code").GetString());
@@ -363,12 +397,13 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
         // SuperAdmin inactivo en Identity -> 403 sin mutar DB
         nextIdentityStatus = HttpStatusCode.OK;
         identityBody = $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":false,"role":"SUPER_ADMIN"}""";
-        using var inactiveSuspend = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{seeded.TenantId:D}/suspend", superAdminJwt, ct);
+        var someVersion = Guid.NewGuid().ToString("D");
+        using var inactiveSuspend = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{seeded.TenantId:D}/suspend", superAdminJwt, ct, expectedVersion: someVersion);
         Assert.Equal(HttpStatusCode.Forbidden, inactiveSuspend.StatusCode);
 
         // Identity inaccesible -> 503 fail-closed sin mutar DB
         throwTransport = true;
-        using var outageQuota = await SendJsonAsync(host.HttpClient, HttpMethod.Put, $"/v1/tenants/{seeded.TenantId:D}/quota", """{"maxActiveAccounts":99}""", superAdminJwt, ct);
+        using var outageQuota = await SendJsonAsync(host.HttpClient, HttpMethod.Put, $"/v1/tenants/{seeded.TenantId:D}/quota", """{"maxActiveAccounts":99}""", superAdminJwt, ct, expectedVersion: someVersion);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, outageQuota.StatusCode);
 
         // DB intacta tras todos los rechazos
@@ -380,7 +415,7 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
     }
 
     [Fact]
-    public async Task OptimisticConcurrency_DetectsStaleETagsAcrossLifecycleAndInitialActivation()
+    public async Task TenantVersionConcurrency_EnforcesRequiredHeader_RejectsMissingInvalidAndStale_AndPreservesInitialActivation()
     {
         var ct = TestContext.Current.CancellationToken;
         var dbConn = await CreateMigratedDbAsync("concurrency", ct);
@@ -391,41 +426,94 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
 
         await using var host = await StartLifecycleHostAsync(dbConn, CreateActiveSuperAdminStub(subjectId), ct);
 
+        // 0. Alta administrativa (POST /v1/tenants) NO exige X-Expected-Tenant-Version y sí emite X-Tenant-Version
+        using var registerResp = await SendJsonAsync(
+            host.HttpClient,
+            HttpMethod.Post,
+            "/v1/tenants",
+            """
+            {
+              "publicId": "clinica-post-sin-version",
+              "name": "Clínica Sin Versión Previa",
+              "contactEmail": "contacto@clinica-post-sin-version.test",
+              "initialAdminFullName": "Dra. Admin Nueva",
+              "initialAdminEmail": "admin@clinica-post-sin-version.test",
+              "maxActiveAccounts": 12
+            }
+            """,
+            jwt,
+            ct);
+        Assert.Equal(HttpStatusCode.Created, registerResp.StatusCode);
+        Assert.False(registerResp.Headers.Contains("ETag"));
+        var registeredVersion = GetTenantVersionHeader(registerResp);
+        Assert.True(Guid.TryParseExact(registeredVersion, "D", out _));
+
+        // 1. Todas las cuatro mutaciones sin X-Expected-Tenant-Version -> 400 MISSING_TENANT_VERSION sin tocar PostgreSQL
+        foreach (var (method, path, body) in new (HttpMethod, string, string?)[]
+        {
+            (HttpMethod.Patch, $"/v1/tenants/{active.TenantId:D}", """{"name":"Sin Version"}"""),
+            (HttpMethod.Put, $"/v1/tenants/{active.TenantId:D}/quota", """{"maxActiveAccounts":25}"""),
+            (HttpMethod.Post, $"/v1/tenants/{active.TenantId:D}/suspend", null),
+            (HttpMethod.Post, $"/v1/tenants/{active.TenantId:D}/reactivate", null)
+        })
+        {
+            using var missingResp = method == HttpMethod.Post && body is null
+                ? await SendEmptyPostAsync(host.HttpClient, path, jwt, ct)
+                : await SendJsonAsync(host.HttpClient, method, path, body!, jwt, ct);
+
+            Assert.Equal(HttpStatusCode.BadRequest, missingResp.StatusCode);
+            using var missingDoc = JsonDocument.Parse(await missingResp.Content.ReadAsStringAsync(ct));
+            Assert.Equal("MISSING_TENANT_VERSION", missingDoc.RootElement.GetProperty("code").GetString());
+        }
+
+        // 2. Token malformado / vacío / entre comillas -> 400 INVALID_TENANT_VERSION sin modificar PostgreSQL
         using var initialGet = await SendGetAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}", jwt, ct);
-        var staleEtag = initialGet.Headers.ETag?.ToString();
-        Assert.NotNull(staleEtag);
+        var staleVersion = GetTenantVersionHeader(initialGet);
 
-        // 1. Suspensión rota ConcurrencyStamp / ETag
-        using var suspendOk = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/suspend", jwt, ct, ifMatch: staleEtag);
+        foreach (var badVersion in new[] { "not-a-uuid", $"\"{staleVersion}\"", Guid.Empty.ToString("D") })
+        {
+            using var badVersionResp = await SendEmptyPostAsync(
+                host.HttpClient,
+                $"/v1/tenants/{active.TenantId:D}/suspend",
+                jwt,
+                ct,
+                expectedVersion: badVersion);
+            Assert.Equal(HttpStatusCode.BadRequest, badVersionResp.StatusCode);
+            using var badDoc = JsonDocument.Parse(await badVersionResp.Content.ReadAsStringAsync(ct));
+            Assert.Equal("INVALID_TENANT_VERSION", badDoc.RootElement.GetProperty("code").GetString());
+        }
+
+        // 3. Suspensión válida rota ConcurrencyStamp / X-Tenant-Version
+        using var suspendOk = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/suspend", jwt, ct, expectedVersion: staleVersion);
         Assert.Equal(HttpStatusCode.OK, suspendOk.StatusCode);
-        var afterSuspendEtag = suspendOk.Headers.ETag?.ToString();
-        Assert.NotEqual(staleEtag, afterSuspendEtag);
+        var afterSuspendVersion = GetTenantVersionHeader(suspendOk);
+        Assert.NotEqual(staleVersion, afterSuspendVersion);
 
-        // 2. Modificación de cuota o datos con ETag previo -> 409 CONCURRENCY_CONFLICT sin sobrescribir
-        using var staleQuota = await SendJsonAsync(host.HttpClient, HttpMethod.Put, $"/v1/tenants/{active.TenantId:D}/quota", """{"maxActiveAccounts":40}""", jwt, ct, ifMatch: staleEtag);
+        // 4. Modificación de cuota, datos o reactivación con versión previa -> 409 CONCURRENCY_CONFLICT sin sobrescribir
+        using var staleQuota = await SendJsonAsync(host.HttpClient, HttpMethod.Put, $"/v1/tenants/{active.TenantId:D}/quota", """{"maxActiveAccounts":40}""", jwt, ct, expectedVersion: staleVersion);
         Assert.Equal(HttpStatusCode.Conflict, staleQuota.StatusCode);
         using var staleQuotaDoc = JsonDocument.Parse(await staleQuota.Content.ReadAsStringAsync(ct));
         Assert.Equal("CONCURRENCY_CONFLICT", staleQuotaDoc.RootElement.GetProperty("code").GetString());
 
-        using var stalePatch = await SendJsonAsync(host.HttpClient, HttpMethod.Patch, $"/v1/tenants/{active.TenantId:D}", """{"name":"No Sobrescribir"}""", jwt, ct, ifMatch: staleEtag);
+        using var stalePatch = await SendJsonAsync(host.HttpClient, HttpMethod.Patch, $"/v1/tenants/{active.TenantId:D}", """{"name":"No Sobrescribir"}""", jwt, ct, expectedVersion: staleVersion);
         Assert.Equal(HttpStatusCode.Conflict, stalePatch.StatusCode);
 
-        // 3. If-Match malformado -> 400 INVALID_IF_MATCH
-        using var malformedIfMatch = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/reactivate", jwt, ct, ifMatch: "not-a-quoted-etag");
-        Assert.Equal(HttpStatusCode.BadRequest, malformedIfMatch.StatusCode);
-
-        // 4. Interacción con activación inicial PLAT-05D: un PATCH mientras está PENDIENTE_ADMIN rota concurrency_stamp antes de activar,
+        // 5. Interacción con activación inicial PLAT-05D: un PATCH mientras está PENDIENTE_ADMIN rota concurrency_stamp antes de activar,
         //    pero la activación atómica posterior en Worker sigue completando sobre PENDIENTE_ADMIN sin perder los nuevos datos.
         var pending = await SeedTenantWithCompletedProvisioningAsync(dbConn, "clinica-p05d-p06", clock, maxAccounts: 10, makeActive: false, ct);
+        using var getPending = await SendGetAsync(host.HttpClient, $"/v1/tenants/{pending.TenantId:D}", jwt, ct);
+        var pendingVersion = GetTenantVersionHeader(getPending);
+
         using var patchPending = await SendJsonAsync(
             host.HttpClient,
             HttpMethod.Patch,
             $"/v1/tenants/{pending.TenantId:D}",
             """{"name":"Clínica Actualizada Antes De Activar"}""",
             jwt,
-            ct);
+            ct,
+            expectedVersion: pendingVersion);
         Assert.Equal(HttpStatusCode.OK, patchPending.StatusCode);
-        var etagBeforeActivation = patchPending.Headers.ETag?.ToString();
+        var versionBeforeActivation = GetTenantVersionHeader(patchPending);
 
         // Worker activa con PLAT-05D sobre PostgreSQL real
         await using (var workerDb = fixture.CreateDbContext(dbConn))
@@ -437,19 +525,53 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             Assert.Equal(TenantActivationStatus.Activated, actRes.Status);
         }
 
-        // Un ETag anterior a la activación PLAT-05D ya es obsoleto y rechazado con 409
+        // Una versión anterior a la activación PLAT-05D ya es obsoleta y rechazado con 409
         using var postActivationStaleSuspend = await SendEmptyPostAsync(
             host.HttpClient,
             $"/v1/tenants/{pending.TenantId:D}/suspend",
             jwt,
             ct,
-            ifMatch: etagBeforeActivation);
+            expectedVersion: versionBeforeActivation);
         Assert.Equal(HttpStatusCode.Conflict, postActivationStaleSuspend.StatusCode);
 
         await using var checkDb = fixture.CreateDbContext(dbConn);
         var finalTenant = await checkDb.Tenants.AsNoTracking().SingleAsync(t => t.Id == pending.TenantId, ct);
         Assert.Equal(DomainOperationalState.Activa, finalTenant.OperationalState);
         Assert.Equal("Clínica Actualizada Antes De Activar", finalTenant.Name);
+        Assert.Equal(10, (await checkDb.Tenants.AsNoTracking().SingleAsync(t => t.Id == active.TenantId, ct)).MaxActiveAccounts);
+    }
+
+    [Fact]
+    public async Task OptimisticConcurrency_TwoEfCoreContextsLoadingSameTenant_AllowsFirstWriteAndRejectsSecond()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dbConn = await CreateMigratedDbAsync("ef_race", ct);
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 11, 29, 20, 0, 0, TimeSpan.Zero));
+        var seeded = await SeedTenantWithCompletedProvisioningAsync(dbConn, "clinica-ef-race", clock, maxAccounts: 10, makeActive: true, ct);
+
+        await using var ctxOne = fixture.CreateDbContext(dbConn);
+        await using var ctxTwo = fixture.CreateDbContext(dbConn);
+
+        var tenantOne = await ctxOne.Tenants.SingleAsync(t => t.Id == seeded.TenantId, ct);
+        var tenantTwo = await ctxTwo.Tenants.SingleAsync(t => t.Id == seeded.TenantId, ct);
+        var originalStamp = tenantOne.ConcurrencyStamp;
+        Assert.Equal(originalStamp, tenantTwo.ConcurrencyStamp);
+
+        // Contexto 1 aplica cuota 25 y persiste correctamente
+        Assert.True(tenantOne.TryUpdateQuota(25, clock.GetUtcNow(), out var statusOne, out _));
+        Assert.Equal(TenantQuotaUpdateStatus.Updated, statusOne);
+        Assert.True(await Saas.Platform.Api.Features.Tenants.TenantLifecyclePersistence.TrySaveChangesWithConcurrencyAsync(ctxOne, ct));
+
+        // Contexto 2 parte de la misma versión original, modifica nombre e intenta persistir -> DbUpdateConcurrencyException capturada (false)
+        Assert.True(tenantTwo.TryUpdateAdministrativeData(true, "Escritura Obsoleta", false, null, clock.GetUtcNow().AddSeconds(1), out var changedTwo, out _));
+        Assert.True(changedTwo);
+        Assert.False(await Saas.Platform.Api.Features.Tenants.TenantLifecyclePersistence.TrySaveChangesWithConcurrencyAsync(ctxTwo, ct));
+
+        await using var verifyDb = fixture.CreateDbContext(dbConn);
+        var persisted = await verifyDb.Tenants.AsNoTracking().SingleAsync(t => t.Id == seeded.TenantId, ct);
+        Assert.Equal(25, persisted.MaxActiveAccounts);
+        Assert.Equal($"Clínica clinica-ef-race", persisted.Name);
+        Assert.NotEqual(originalStamp, persisted.ConcurrencyStamp);
     }
 
     private sealed record SeededTenantInfo(Guid TenantId, Guid OperationId, DateTimeOffset? CompletedAtUtc, byte[] Fingerprint);
@@ -608,7 +730,15 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
                 "application/json")
         });
 
-    private static HttpRequestMessage CreateHttpRequest(HttpMethod method, string path, string? body, string? bearer, string? ifMatch = null)
+    private static string GetTenantVersionHeader(HttpResponseMessage response)
+    {
+        Assert.True(response.Headers.TryGetValues(TenantAdminEndpoints.TenantVersionResponseHeader, out var values));
+        var version = Assert.Single(values);
+        Assert.True(Guid.TryParseExact(version, "D", out var parsed) && parsed != Guid.Empty);
+        return version;
+    }
+
+    private static HttpRequestMessage CreateHttpRequest(HttpMethod method, string path, string? body, string? bearer, string? expectedVersion = null)
     {
         var req = new HttpRequestMessage(method, path);
         if (body is not null)
@@ -621,9 +751,9 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
         }
 
-        if (ifMatch is not null)
+        if (expectedVersion is not null)
         {
-            req.Headers.TryAddWithoutValidation("If-Match", ifMatch);
+            req.Headers.TryAddWithoutValidation(TenantAdminEndpoints.ExpectedTenantVersionRequestHeader, expectedVersion);
         }
 
         return req;
@@ -635,15 +765,15 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
         return await client.SendAsync(req, ct);
     }
 
-    private static async Task<HttpResponseMessage> SendJsonAsync(HttpClient client, HttpMethod method, string path, string body, string jwt, CancellationToken ct, string? ifMatch = null)
+    private static async Task<HttpResponseMessage> SendJsonAsync(HttpClient client, HttpMethod method, string path, string body, string jwt, CancellationToken ct, string? expectedVersion = null)
     {
-        using var req = CreateHttpRequest(method, path, body, jwt, ifMatch);
+        using var req = CreateHttpRequest(method, path, body, jwt, expectedVersion);
         return await client.SendAsync(req, ct);
     }
 
-    private static async Task<HttpResponseMessage> SendEmptyPostAsync(HttpClient client, string path, string jwt, CancellationToken ct, string? ifMatch = null)
+    private static async Task<HttpResponseMessage> SendEmptyPostAsync(HttpClient client, string path, string jwt, CancellationToken ct, string? expectedVersion = null)
     {
-        using var req = CreateHttpRequest(HttpMethod.Post, path, null, jwt, ifMatch);
+        using var req = CreateHttpRequest(HttpMethod.Post, path, null, jwt, expectedVersion);
         return await client.SendAsync(req, ct);
     }
 

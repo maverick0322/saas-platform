@@ -6,7 +6,7 @@ namespace Saas.Platform.Api.Features.Tenants.SuspendTenant;
 
 public sealed record SuspendTenantCommand(
     Guid TenantId,
-    Guid? ExpectedConcurrencyStamp = null);
+    Guid ExpectedConcurrencyStamp);
 
 public enum SuspendTenantStatus
 {

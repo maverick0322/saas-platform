@@ -10,7 +10,7 @@ public sealed record UpdateTenantAdminDataCommand(
     string? Name,
     bool HasContactEmail,
     string? ContactEmail,
-    Guid? ExpectedConcurrencyStamp = null);
+    Guid ExpectedConcurrencyStamp);
 
 public enum UpdateTenantAdminDataStatus
 {

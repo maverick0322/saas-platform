@@ -161,17 +161,26 @@ internal static class AdminProblemDetailsWriter
             StatusCodes.Status409Conflict,
             "https://vital.internal/problems/concurrency-conflict",
             "Concurrency conflict",
-            "The tenant record was modified concurrently; retrieve the latest representation and retry with the current ETag.",
+            "The tenant record was modified concurrently; retrieve the latest representation and retry with the current X-Tenant-Version in X-Expected-Tenant-Version.",
             "CONCURRENCY_CONFLICT");
 
-    public static Task WriteInvalidIfMatchAsync(HttpContext context) =>
+    public static Task WriteMissingTenantVersionAsync(HttpContext context) =>
         WriteProblemAsync(
             context,
             StatusCodes.Status400BadRequest,
-            "https://vital.internal/problems/invalid-if-match",
-            "Invalid If-Match precondition",
-            "The If-Match header must be a single strong quoted ETag matching the tenant version token.",
-            "INVALID_IF_MATCH");
+            "https://vital.internal/problems/missing-tenant-version",
+            "Missing tenant version header",
+            "The X-Expected-Tenant-Version header is required with the current tenant version UUID.",
+            "MISSING_TENANT_VERSION");
+
+    public static Task WriteInvalidTenantVersionAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status400BadRequest,
+            "https://vital.internal/problems/invalid-tenant-version",
+            "Invalid tenant version header",
+            "The X-Expected-Tenant-Version header must be a single non-empty canonical UUID matching the tenant version token.",
+            "INVALID_TENANT_VERSION");
 
     public static Task WriteQuotaReductionNotSupportedAsync(HttpContext context) =>
         WriteProblemAsync(

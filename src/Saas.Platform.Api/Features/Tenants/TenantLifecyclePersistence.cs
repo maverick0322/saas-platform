@@ -28,19 +28,14 @@ internal static class TenantLifecyclePersistence
     public static bool TryBindExpectedStamp(
         PlatformDbContext dbContext,
         Tenant tenant,
-        Guid? expectedConcurrencyStamp)
+        Guid expectedConcurrencyStamp)
     {
-        if (!expectedConcurrencyStamp.HasValue)
-        {
-            return true;
-        }
-
-        if (tenant.ConcurrencyStamp != expectedConcurrencyStamp.Value)
+        if (expectedConcurrencyStamp == Guid.Empty || tenant.ConcurrencyStamp != expectedConcurrencyStamp)
         {
             return false;
         }
 
-        dbContext.Entry(tenant).Property(t => t.ConcurrencyStamp).OriginalValue = expectedConcurrencyStamp.Value;
+        dbContext.Entry(tenant).Property(t => t.ConcurrencyStamp).OriginalValue = expectedConcurrencyStamp;
         return true;
     }
 

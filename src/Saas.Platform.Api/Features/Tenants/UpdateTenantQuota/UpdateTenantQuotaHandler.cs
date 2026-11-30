@@ -7,7 +7,7 @@ namespace Saas.Platform.Api.Features.Tenants.UpdateTenantQuota;
 public sealed record UpdateTenantQuotaCommand(
     Guid TenantId,
     int? MaxActiveAccounts,
-    Guid? ExpectedConcurrencyStamp = null);
+    Guid ExpectedConcurrencyStamp);
 
 public enum UpdateTenantQuotaStatus
 {

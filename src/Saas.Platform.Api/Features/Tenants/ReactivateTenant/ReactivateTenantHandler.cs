@@ -6,7 +6,7 @@ namespace Saas.Platform.Api.Features.Tenants.ReactivateTenant;
 
 public sealed record ReactivateTenantCommand(
     Guid TenantId,
-    Guid? ExpectedConcurrencyStamp = null);
+    Guid ExpectedConcurrencyStamp);
 
 public enum ReactivateTenantStatus
 {
