@@ -11,7 +11,11 @@ using Saas.Platform.Api.Features.Tenants.AdminHttp;
 using Saas.Platform.Api.Features.Tenants.GetTenantAccessState;
 using Saas.Platform.Api.Features.Tenants.GetTenantById;
 using Saas.Platform.Api.Features.Tenants.ListTenants;
+using Saas.Platform.Api.Features.Tenants.ReactivateTenant;
 using Saas.Platform.Api.Features.Tenants.RegisterTenant;
+using Saas.Platform.Api.Features.Tenants.SuspendTenant;
+using Saas.Platform.Api.Features.Tenants.UpdateTenantAdminData;
+using Saas.Platform.Api.Features.Tenants.UpdateTenantQuota;
 using Saas.Platform.Api.Persistence;
 
 namespace Saas.Platform.Api;
@@ -103,6 +107,10 @@ public static class PlatformHostFactory
         builder.Services.AddScoped<RegisterTenantHandler>();
         builder.Services.AddScoped<GetTenantByIdHandler>();
         builder.Services.AddScoped<ListTenantsHandler>();
+        builder.Services.AddScoped<UpdateTenantAdminDataHandler>();
+        builder.Services.AddScoped<UpdateTenantQuotaHandler>();
+        builder.Services.AddScoped<SuspendTenantHandler>();
+        builder.Services.AddScoped<ReactivateTenantHandler>();
 
         configureBuilder?.Invoke(builder);
 

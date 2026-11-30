@@ -16,7 +16,8 @@ public sealed record TenantDetails(
     int? MaxActiveAccounts,
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset UpdatedAtUtc,
-    TenantProvisioningSummary? InitialProvisioning);
+    TenantProvisioningSummary? InitialProvisioning,
+    Guid ConcurrencyStamp = default);
 
 internal static class TenantDetailsMapper
 {
@@ -53,5 +54,6 @@ internal static class TenantDetailsMapper
                     operation.InfrastructureStageState,
                     operation.ServiceDatabasesStageState,
                     operation.ClinicalStageState,
-                    operation.IdentityStageState));
+                    operation.IdentityStageState),
+            tenant.ConcurrencyStamp);
 }

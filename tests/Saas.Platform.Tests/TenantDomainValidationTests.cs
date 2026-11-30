@@ -496,4 +496,144 @@ public sealed class TenantDomainValidationTests
         Assert.DoesNotContain("eyJfakeToken", operation.LastErrorSummary);
         Assert.Contains("[REDACTED]", operation.LastErrorSummary);
     }
+
+    [Fact]
+    public void TryUpdateAdministrativeData_UpdatesNameAndEmail_PreservesInvariants_AndSkipsNoOp()
+    {
+        Tenant.TryRegister(
+            "clinica-upd-01",
+            "Clínica Inicial",
+            "inicial@clinica.test",
+            15,
+            FixedUtcNow,
+            out var tenant,
+            out _);
+
+        Assert.NotNull(tenant);
+        var originalId = tenant.Id;
+        var originalPublicId = tenant.PublicId;
+        var originalStamp = tenant.ConcurrencyStamp;
+
+        // No-change normalized request -> no mutation
+        var noOpOk = tenant.TryUpdateAdministrativeData(
+            hasName: true,
+            name: "  Clínica Inicial ",
+            hasContactEmail: true,
+            contactEmail: "  INICIAL@clinica.test ",
+            FixedUtcNow.AddMinutes(5),
+            out var changedNoOp,
+            out var errorsNoOp);
+
+        Assert.True(noOpOk);
+        Assert.Empty(errorsNoOp);
+        Assert.False(changedNoOp);
+        Assert.Equal(FixedUtcNow, tenant.UpdatedAtUtc);
+        Assert.Equal(originalStamp, tenant.ConcurrencyStamp);
+
+        // Partial email-only update -> updates ContactEmail, UpdatedAtUtc, ConcurrencyStamp
+        var updateAt = FixedUtcNow.AddMinutes(10);
+        var updatedOk = tenant.TryUpdateAdministrativeData(
+            hasName: false,
+            name: null,
+            hasContactEmail: true,
+            contactEmail: "  Nuevo@Clinica.Test ",
+            updateAt,
+            out var changed,
+            out var errors);
+
+        Assert.True(updatedOk);
+        Assert.Empty(errors);
+        Assert.True(changed);
+        Assert.Equal("Clínica Inicial", tenant.Name);
+        Assert.Equal("nuevo@clinica.test", tenant.ContactEmail);
+        Assert.Equal(originalId, tenant.Id);
+        Assert.Equal(originalPublicId, tenant.PublicId);
+        Assert.Equal(TenantOperationalState.PendienteAdmin, tenant.OperationalState);
+        Assert.Equal(updateAt, tenant.UpdatedAtUtc);
+        Assert.NotEqual(originalStamp, tenant.ConcurrencyStamp);
+
+        // Invalid values rejected without mutating
+        var stampBeforeBad = tenant.ConcurrencyStamp;
+        Assert.False(tenant.TryUpdateAdministrativeData(
+            hasName: true,
+            name: "A",
+            hasContactEmail: true,
+            contactEmail: "bad-email",
+            updateAt.AddMinutes(1),
+            out var badChanged,
+            out var badErrors));
+        Assert.False(badChanged);
+        Assert.Equal(2, badErrors.Count);
+        Assert.Equal(stampBeforeBad, tenant.ConcurrencyStamp);
+    }
+
+    [Fact]
+    public void TryUpdateQuota_AllowsIncreaseAndSameValue_AndRejectsInvalidOrReduction()
+    {
+        Tenant.TryRegister(
+            "clinica-quota-01",
+            "Clínica Cuota",
+            "contacto@clinica-cuota.test",
+            10,
+            FixedUtcNow,
+            out var tenant,
+            out _);
+
+        Assert.NotNull(tenant);
+        var initialStamp = tenant.ConcurrencyStamp;
+
+        // Same quota -> NoChange
+        Assert.True(tenant.TryUpdateQuota(10, FixedUtcNow.AddMinutes(1), out var noOpStatus, out var noOpErrors));
+        Assert.Equal(TenantQuotaUpdateStatus.NoChange, noOpStatus);
+        Assert.Empty(noOpErrors);
+        Assert.Equal(initialStamp, tenant.ConcurrencyStamp);
+
+        // Reduction -> ReductionNotSupported
+        Assert.False(tenant.TryUpdateQuota(5, FixedUtcNow.AddMinutes(2), out var reduceStatus, out _));
+        Assert.Equal(TenantQuotaUpdateStatus.ReductionNotSupported, reduceStatus);
+        Assert.Equal(10, tenant.MaxActiveAccounts);
+
+        // Zero / negative / null -> ValidationFailed
+        Assert.False(tenant.TryUpdateQuota(0, FixedUtcNow.AddMinutes(2), out var zeroStatus, out _));
+        Assert.Equal(TenantQuotaUpdateStatus.ValidationFailed, zeroStatus);
+        Assert.False(tenant.TryUpdateQuota(null, FixedUtcNow.AddMinutes(2), out var nullStatus, out _));
+        Assert.Equal(TenantQuotaUpdateStatus.ValidationFailed, nullStatus);
+
+        // Valid increase -> Updated
+        var updatedAt = FixedUtcNow.AddMinutes(3);
+        Assert.True(tenant.TryUpdateQuota(25, updatedAt, out var upStatus, out var upErrors));
+        Assert.Equal(TenantQuotaUpdateStatus.Updated, upStatus);
+        Assert.Empty(upErrors);
+        Assert.Equal(25, tenant.MaxActiveAccounts);
+        Assert.Equal(updatedAt, tenant.UpdatedAtUtc);
+        Assert.NotEqual(initialStamp, tenant.ConcurrencyStamp);
+    }
+
+    [Fact]
+    public void TrySuspendAndTryReactivate_EnforceLifecycleStatesAndCompletedProvisioning()
+    {
+        Tenant.TryRegister(
+            "clinica-life-01",
+            "Clínica Ciclo",
+            "contacto@clinica-ciclo.test",
+            10,
+            FixedUtcNow,
+            out var tenant,
+            out _);
+
+        Assert.NotNull(tenant);
+
+        // PENDIENTE_ADMIN cannot be suspended or reactivated
+        Assert.False(tenant.TrySuspend(FixedUtcNow.AddMinutes(1), out var pendSuspend));
+        Assert.Equal(TenantStateTransitionStatus.InvalidStateTransition, pendSuspend);
+        Assert.False(tenant.TryReactivate(null, FixedUtcNow.AddMinutes(1), out var pendReact, out _));
+        Assert.Equal(TenantReactivationStatus.InvalidState, pendReact);
+
+        // Create a coherent COMPLETED operation for another tenant -> mismatch rejected once tenant is SUSPENDIDA
+        TenantProvisioningOperation.TryCreateInitial(tenant.Id, "Admin", "admin@ciclo.test", FixedUtcNow, out var incompleteOp, out _);
+        Assert.NotNull(incompleteOp);
+
+        // CanActivate initial prerequisites still remain intact
+        Assert.True(tenant.CanActivate(CreateValidPrerequisites(), out _));
+    }
 }

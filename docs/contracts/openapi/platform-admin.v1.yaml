@@ -11,15 +11,18 @@ info:
     revision y aprobacion formal previa a PLAT-04B).
 
     Estado normativo y seguridad:
-    - Documento candidato; no incluye suspension/reactivacion, edicion de cuotas, reintentos manuales ni activacion efectiva.
+    - Incluye registro, consulta y operaciones administrativas del ciclo de vida de clinicas (PLAT-06):
+      actualizacion administrativa (`PATCH`), aumento de cuota (`PUT /quota`), suspension (`POST /suspend`)
+      y reactivacion administrativa (`POST /reactivate`), manteniendo fuera planes comerciales y vigencias (PLAT-07).
     - Adopta IDENTITY-SEC-01 (JWT Bearer RS256 emitido exclusivamente por saas-identity,
       iss=saas-identity, aud=vital-saas, ClockSkew=30s, MapInboundClaims=false, rol cerrado SUPER_ADMIN
       y ausencia obligatoria del claim tenant_id).
     - D-HTTP-01: validacion criptografica local RS256 en lecturas (GET); validacion local RS256 mas
       verificacion sincrona de vigencia y rol contra GET /v1/auth/me de saas-identity (mismo sub,
-      active=true, tenantId=null, role=SUPER_ADMIN) en mutaciones sensibles (POST /v1/tenants),
-      con timeout corto configurable, fallo cerrado (503) y sin atribuirle revocacion inmediata
-      tras logout ni comprobacion de bloqueo temporal de cuenta.
+      active=true, tenantId=null, role=SUPER_ADMIN) en mutaciones sensibles (`POST /v1/tenants`, `PATCH`, `PUT /quota`,
+      `POST /suspend`, `POST /reactivate`), con timeout corto configurable y fallo cerrado (`503`).
+    - Concurrencia optimista mediante cabecera estandar `ETag` en respuestas de detalle/mutacion y cabecera opcional
+      `If-Match` en mutaciones de ciclo de vida.
     - Toda respuesta 401 Unauthorized incluye cabecera WWW-Authenticate: Bearer.
 servers:
   - url: http://127.0.0.1:8080
@@ -219,6 +222,9 @@ paths:
       responses:
         '200':
           description: Detalle administrativo de la clinica encontrada.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
           content:
             application/json:
               schema:
@@ -279,6 +285,163 @@ paths:
           $ref: '#/components/responses/TenantNotFound'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+    patch:
+      tags:
+        - Tenants
+      summary: Modificar datos administrativos de la clinica (`name` y/o `contactEmail`)
+      description: |
+        Actualiza parcialmente `name` y/o `contactEmail` sin alterar `publicId`, estado operativo,
+        identificadores, infraestructura ni datos historicos del aprovisionamiento inicial ni credenciales de Identity.
+        Semantica de campos en PATCH:
+        - Campo omitido: conserva el valor persistido actual.
+        - Campo explicito `null`, vacio, duplicado o no permitido: rechazado con `400 VALIDATION_ERROR` / `INVALID_REQUEST_BODY`.
+        - Solicitud sin cambios efectivos: devuelve `200 OK` conservando `updatedAtUtc` y `ETag`.
+      operationId: updateTenantAdminData
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTenantAdminDataRequest'
+      responses:
+        '200':
+          description: Datos administrativos actualizados (o sin cambios efectivos).
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantDetailsResponse'
+        '400':
+          $ref: '#/components/responses/ValidationBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '409':
+          $ref: '#/components/responses/ConcurrencyConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/tenants/{tenantId}/quota:
+    put:
+      tags:
+        - Tenants
+      summary: Actualizar administrativamente la cuota maxima de cuentas activas (`MaxActiveAccounts`)
+      description: |
+        Permite incrementar la cuota o fijarla cuando estuviera ausente (`>= 1`).
+        Una solicitud con el mismo valor devuelve `200 OK` sin modificar marcas temporales.
+        Las reducciones respecto de la cuota vigente quedan rechazadas con `422 QUOTA_REDUCTION_NOT_SUPPORTED`
+        mientras no se ratifique la politica de capacidad efectiva con Identity.
+      operationId: updateTenantQuota
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTenantQuotaRequest'
+      responses:
+        '200':
+          description: Cuota actualizada o sin cambios.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantDetailsResponse'
+        '400':
+          $ref: '#/components/responses/ValidationBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '409':
+          $ref: '#/components/responses/ConcurrencyConflict'
+        '422':
+          $ref: '#/components/responses/QuotaReductionNotSupported'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/tenants/{tenantId}/suspend:
+    post:
+      tags:
+        - Tenants
+      summary: Suspender administrativamente una clinica (`ACTIVA` -> `SUSPENDIDA`)
+      description: |
+        Transiciona `ACTIVA` -> `SUSPENDIDA` de forma atomica (`mayAuthenticate = false` en HTTP y gRPC).
+        Idempotente cuando ya se encuentra `SUSPENDIDA`. Rechaza clinicas `PENDIENTE_ADMIN` (`409`).
+        No elimina datos clinicos, infraestructura Kubernetes, claves AES ni operaciones de aprovisionamiento.
+      operationId: suspendTenant
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      responses:
+        '200':
+          description: Clinica suspendida o ya suspendida.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantDetailsResponse'
+        '400':
+          $ref: '#/components/responses/InvalidTenantIdBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '409':
+          $ref: '#/components/responses/LifecycleStateOrConcurrencyConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/tenants/{tenantId}/reactivate:
+    post:
+      tags:
+        - Tenants
+      summary: Reactivar administrativamente una clinica suspendida (`SUSPENDIDA` -> `ACTIVA`)
+      description: |
+        Transiciona `SUSPENDIDA` -> `ACTIVA` validando cuota positiva e integridad de la operacion
+        inicial `COMPLETED` sin re-ejecutar etapas, clusters, bases ni claves, y sin alterar `completedAtUtc`.
+        Idempotente cuando ya se encuentra `ACTIVA`. Rechaza `PENDIENTE_ADMIN` (`409`).
+      operationId: reactivateTenant
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      responses:
+        '200':
+          description: Clinica reactivada o ya activa.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantDetailsResponse'
+        '400':
+          $ref: '#/components/responses/InvalidTenantIdBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '409':
+          $ref: '#/components/responses/LifecycleStateOrConcurrencyConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 components:
   securitySchemes:
     bearerAuth:
@@ -297,12 +460,35 @@ components:
       schema:
         type: string
         example: /v1/tenants/019abc12-3456-7000-8000-000000000101
+    ETag:
+      description: Token fuerte opaco de concurrencia optimista derivado de `ConcurrencyStamp`.
+      required: false
+      schema:
+        type: string
+        example: '"019abc12-3456-7000-8000-000000000999"'
     WwwAuthenticate:
       description: Desafio Bearer devuelto en toda respuesta 401 Unauthorized sin detalles internos.
       required: true
       schema:
         type: string
         example: Bearer
+  parameters:
+    TenantIdPath:
+      name: tenantId
+      in: path
+      required: true
+      description: Identificador UUID de la clinica (no vacio).
+      schema:
+        type: string
+        format: uuid
+    IfMatchOptional:
+      name: If-Match
+      in: header
+      required: false
+      description: Token fuerte entre comillas dobles (`"<uuid>"`) obtenido desde `ETag` para proteger contra actualizaciones obsoletas.
+      schema:
+        type: string
+        example: '"019abc12-3456-7000-8000-000000000999"'
   schemas:
     TenantOperationalState:
       type: string
@@ -375,6 +561,33 @@ components:
           minimum: 1
           description: Cuota maxima de cuentas activas asignada a la clinica (>= 1).
           example: 15
+    UpdateTenantAdminDataRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: |
+        Cuerpo parcial para `PATCH /v1/tenants/{tenantId}`. Debe incluir al menos `name` o `contactEmail`.
+        Los campos omitidos permanecen sin cambio; `null` explicito o campos adicionales se rechazan con `400`.
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 150
+        contactEmail:
+          type: string
+          format: email
+          maxLength: 254
+    UpdateTenantQuotaRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - maxActiveAccounts
+      properties:
+        maxActiveAccounts:
+          type: integer
+          format: int32
+          minimum: 1
+          example: 40
     ProvisioningStagesResponse:
       type: object
       additionalProperties: false
@@ -826,3 +1039,41 @@ components:
                 instance: /v1/tenants
                 code: SERVICE_UNAVAILABLE
                 traceId: 00-7e3f1a9b2c4d5e6f7a8b9c0d1e2f3a4b-6666666666666666-00
+    ConcurrencyConflict:
+      description: El registro fue modificado concurrentemente o el token `If-Match` no coincide.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          examples:
+            concurrencyConflict:
+              value:
+                type: https://vital.internal/problems/concurrency-conflict
+                title: Concurrency conflict
+                status: 409
+                detail: The tenant record was modified concurrently; retrieve the latest representation and retry with the current ETag.
+                instance: /v1/tenants/019abc12-3456-7000-8000-000000000101
+                code: CONCURRENCY_CONFLICT
+                traceId: 00-7e3f1a9b2c4d5e6f7a8b9c0d1e2f3a4b-9999999999999991-00
+    LifecycleStateOrConcurrencyConflict:
+      description: Transicion operativa invalida, prerrequisito incumplido o conflicto de concurrencia (`CONCURRENCY_CONFLICT`, `INVALID_TENANT_STATE_TRANSITION`, `TENANT_REACTIVATION_PREREQUISITE_UNMET`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    QuotaReductionNotSupported:
+      description: La reduccion de cuota respecto del limite vigente no esta admitida en v1 hasta ratificar politica con Identity.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          examples:
+            quotaReductionRejected:
+              value:
+                type: https://vital.internal/problems/quota-reduction-not-supported
+                title: Quota reduction not supported
+                status: 422
+                detail: Reducing MaxActiveAccounts is not supported until active account capacity coordination with Identity is ratified.
+                instance: /v1/tenants/019abc12-3456-7000-8000-000000000101/quota
+                code: QUOTA_REDUCTION_NOT_SUPPORTED
+                traceId: 00-7e3f1a9b2c4d5e6f7a8b9c0d1e2f3a4b-9999999999999992-00

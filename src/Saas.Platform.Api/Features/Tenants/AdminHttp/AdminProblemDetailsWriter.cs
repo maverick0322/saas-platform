@@ -141,6 +141,47 @@ internal static class AdminProblemDetailsWriter
         return WriteJsonPayloadAsync(context, StatusCodes.Status409Conflict, payload);
     }
 
+    public static Task WriteStateConflictAsync(
+        HttpContext context,
+        string type,
+        string title,
+        string detail,
+        string code) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status409Conflict,
+            type,
+            title,
+            detail,
+            code);
+
+    public static Task WriteConcurrencyConflictAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status409Conflict,
+            "https://vital.internal/problems/concurrency-conflict",
+            "Concurrency conflict",
+            "The tenant record was modified concurrently; retrieve the latest representation and retry with the current ETag.",
+            "CONCURRENCY_CONFLICT");
+
+    public static Task WriteInvalidIfMatchAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status400BadRequest,
+            "https://vital.internal/problems/invalid-if-match",
+            "Invalid If-Match precondition",
+            "The If-Match header must be a single strong quoted ETag matching the tenant version token.",
+            "INVALID_IF_MATCH");
+
+    public static Task WriteQuotaReductionNotSupportedAsync(HttpContext context) =>
+        WriteProblemAsync(
+            context,
+            StatusCodes.Status422UnprocessableEntity,
+            "https://vital.internal/problems/quota-reduction-not-supported",
+            "Quota reduction not supported",
+            "Reducing MaxActiveAccounts is not supported until active account capacity coordination with Identity is ratified.",
+            "QUOTA_REDUCTION_NOT_SUPPORTED");
+
     private static Task WriteProblemAsync(
         HttpContext context,
         int statusCode,

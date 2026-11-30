@@ -5,12 +5,24 @@ using Microsoft.AspNetCore.Mvc;
 using Saas.Platform.Api.Domain;
 using Saas.Platform.Api.Features.Tenants.GetTenantById;
 using Saas.Platform.Api.Features.Tenants.ListTenants;
+using Saas.Platform.Api.Features.Tenants.ReactivateTenant;
 using Saas.Platform.Api.Features.Tenants.RegisterTenant;
+using Saas.Platform.Api.Features.Tenants.SuspendTenant;
+using Saas.Platform.Api.Features.Tenants.UpdateTenantAdminData;
+using Saas.Platform.Api.Features.Tenants.UpdateTenantQuota;
 
 namespace Saas.Platform.Api.Features.Tenants.AdminHttp;
 
 internal static class TenantAdminEndpoints
 {
+    private const int MaxPatchBodyBytes = 16 * 1024;
+
+    private static readonly JsonReaderOptions StrictPatchJsonOptions = new()
+    {
+        CommentHandling = JsonCommentHandling.Disallow,
+        AllowTrailingCommas = false
+    };
+
     public static IEndpointRouteBuilder MapAdminTenantEndpoints(this IEndpointRouteBuilder endpoints)
     {
         var group = endpoints.MapGroup("/v1/tenants")
@@ -19,6 +31,10 @@ internal static class TenantAdminEndpoints
         group.MapPost(string.Empty, RegisterTenantAsync);
         group.MapGet(string.Empty, ListTenantsAsync);
         group.MapGet("/{tenantId}", GetTenantByIdAsync);
+        group.MapPatch("/{tenantId}", UpdateTenantAdminDataAsync);
+        group.MapPut("/{tenantId}/quota", UpdateTenantQuotaAsync);
+        group.MapPost("/{tenantId}/suspend", SuspendTenantAsync);
+        group.MapPost("/{tenantId}/reactivate", ReactivateTenantAsync);
 
         return endpoints;
     }
@@ -50,28 +66,13 @@ internal static class TenantAdminEndpoints
             return;
         }
 
-        var verificationOutcome = await identityVerifier.VerifySuperAdminAsync(
-            actorSubjectId,
-            bearerToken,
-            cancellationToken);
-
-        switch (verificationOutcome)
+        if (!await VerifySuperAdminOutcomeAsync(httpContext, identityVerifier, actorSubjectId, bearerToken, cancellationToken))
         {
-            case IdentityAccountVerificationOutcome.Unauthorized:
-                await AdminProblemDetailsWriter.WriteUnauthorizedAsync(httpContext);
-                return;
-            case IdentityAccountVerificationOutcome.Forbidden:
-                await AdminProblemDetailsWriter.WriteForbiddenAsync(httpContext);
-                return;
-            case IdentityAccountVerificationOutcome.Unavailable:
-                await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
-                return;
-            case IdentityAccountVerificationOutcome.Verified:
-                break;
-            default:
-                await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
-                return;
+            return;
         }
+
+        var logger = loggerFactory.CreateLogger("TenantAdminEndpoints");
+        var traceId = AdminProblemDetailsWriter.ResolveTraceId(httpContext);
 
         RegisterTenantResult result;
         try
@@ -88,65 +89,49 @@ internal static class TenantAdminEndpoints
         }
         catch (Exception ex) when (DatabaseExceptionClassifier.IsPostgreSqlUnavailable(ex))
         {
-            loggerFactory.CreateLogger("TenantAdminEndpoints").LogWarning(
+            logger.LogWarning(
                 "PostgreSQL unavailable during administrative tenant registration by actor {ActorSubjectId} (TraceId={TraceId}).",
                 actorSubjectId,
-                AdminProblemDetailsWriter.ResolveTraceId(httpContext));
+                traceId);
             await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
             return;
         }
 
-        var logger = loggerFactory.CreateLogger("TenantAdminEndpoints");
-        var traceId = AdminProblemDetailsWriter.ResolveTraceId(httpContext);
-
         switch (result.Status)
         {
             case RegisterTenantStatus.Created when result.Tenant is not null:
-            {
-                var responseBody = TenantAdminHttpMapper.ToDetailsResponse(result.Tenant);
+                httpContext.Response.Headers.Location = $"/v1/tenants/{result.Tenant.Id:D}";
                 logger.LogInformation(
-                    "Administrative tenant created by ActorSubjectId={ActorSubjectId} TenantId={TenantId} PublicId={PublicId} OperationId={OperationId} TraceId={TraceId} CreatedAtUtc={CreatedAtUtc}.",
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} PublicId={PublicId} OperationId={OperationId} TraceId={TraceId} TimestampUtc={TimestampUtc}.",
+                    "RegisterTenant",
+                    "Created",
                     actorSubjectId,
-                    responseBody.Id,
-                    responseBody.PublicId,
-                    responseBody.InitialProvisioning?.OperationId,
+                    result.Tenant.Id,
+                    result.Tenant.PublicId,
+                    result.Tenant.InitialProvisioning?.OperationId,
                     traceId,
-                    responseBody.CreatedAtUtc);
+                    result.Tenant.CreatedAtUtc);
 
-                httpContext.Response.StatusCode = StatusCodes.Status201Created;
-                httpContext.Response.Headers.Location = $"/v1/tenants/{responseBody.Id:D}";
-                await httpContext.Response.WriteAsJsonAsync(
-                    responseBody,
-                    AdminHttpJsonOptions.Default,
-                    "application/json; charset=utf-8",
-                    cancellationToken);
+                await WriteDetailsResponseAsync(httpContext, StatusCodes.Status201Created, result.Tenant, cancellationToken);
                 return;
-            }
 
             case RegisterTenantStatus.ValidationFailed:
-            {
-                var errors = result.ValidationErrors
-                    .Select(err => new ValidationErrorItemResponse(
-                        TenantAdminHttpMapper.ToCamelCaseField(err.Field),
-                        err.Code,
-                        err.Message))
-                    .ToArray();
-
-                await AdminProblemDetailsWriter.WriteValidationAsync(
+                await WriteValidationErrorsAsync(
                     httpContext,
                     "https://vital.internal/problems/validation-error",
                     "Validation failed",
                     "One or more validation errors occurred while processing the tenant registration.",
                     "VALIDATION_ERROR",
-                    errors);
+                    result.ValidationErrors);
                 return;
-            }
 
             case RegisterTenantStatus.Conflict when result.ConflictKind == RegisterTenantConflictKind.PublicIdAlreadyExists:
             {
                 var normalizedSlug = Tenant.NormalizePublicId(requestModel.PublicId);
                 logger.LogWarning(
-                    "Administrative tenant registration conflict by ActorSubjectId={ActorSubjectId} PublicId={PublicId} ExistingTenantId={ExistingTenantId} TraceId={TraceId}.",
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} PublicId={PublicId} ExistingTenantId={ExistingTenantId} TraceId={TraceId}.",
+                    "RegisterTenant",
+                    "PublicIdConflict",
                     actorSubjectId,
                     normalizedSlug,
                     result.ExistingTenantId,
@@ -156,7 +141,6 @@ internal static class TenantAdminEndpoints
                 return;
             }
 
-            case RegisterTenantStatus.Conflict:
             default:
                 logger.LogError(
                     "Unexpected internal conflict during administrative tenant registration by ActorSubjectId={ActorSubjectId} TraceId={TraceId}.",
@@ -215,22 +199,22 @@ internal static class TenantAdminEndpoints
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
-        if (!Guid.TryParse(tenantId, out var parsedTenantId) || parsedTenantId == Guid.Empty)
+        var parsedTenantId = await TryParseTenantRouteIdAsync(tenantId, httpContext);
+        if (parsedTenantId is null)
         {
-            await AdminProblemDetailsWriter.WriteInvalidTenantIdAsync(httpContext);
             return;
         }
 
         TenantDetails? details;
         try
         {
-            details = await handler.HandleAsync(new GetTenantByIdQuery(parsedTenantId), cancellationToken);
+            details = await handler.HandleAsync(new GetTenantByIdQuery(parsedTenantId.Value), cancellationToken);
         }
         catch (Exception ex) when (DatabaseExceptionClassifier.IsPostgreSqlUnavailable(ex))
         {
             loggerFactory.CreateLogger("TenantAdminEndpoints").LogWarning(
                 "PostgreSQL unavailable while querying tenant {TenantId} (TraceId={TraceId}).",
-                parsedTenantId,
+                parsedTenantId.Value,
                 AdminProblemDetailsWriter.ResolveTraceId(httpContext));
             await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
             return;
@@ -242,13 +226,584 @@ internal static class TenantAdminEndpoints
             return;
         }
 
+        await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, details, cancellationToken);
+    }
+
+    private static async Task UpdateTenantAdminDataAsync(
+        string tenantId,
+        HttpContext httpContext,
+        IIdentityAccountVerifier identityVerifier,
+        UpdateTenantAdminDataHandler handler,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        var parsedTenantId = await TryParseTenantRouteIdAsync(tenantId, httpContext);
+        if (parsedTenantId is null)
+        {
+            return;
+        }
+
+        var (ifMatchValid, expectedStamp) = await TryParseIfMatchAsync(httpContext);
+        if (!ifMatchValid)
+        {
+            return;
+        }
+
+        var (authorized, actorSubjectId) = await TryAuthorizeMutationAsync(httpContext, identityVerifier, cancellationToken);
+        if (!authorized)
+        {
+            return;
+        }
+
+        var (parseSuccess, hasName, name, hasContactEmail, contactEmail, parseErrors) =
+            await TryReadPatchAdminRequestAsync(httpContext.Request, cancellationToken);
+        if (!parseSuccess)
+        {
+            await AdminProblemDetailsWriter.WriteValidationAsync(
+                httpContext,
+                "https://vital.internal/problems/invalid-request-body",
+                "Invalid request body",
+                "The request body must be a JSON object with valid non-null name and/or contactEmail fields.",
+                "INVALID_REQUEST_BODY",
+                parseErrors);
+            return;
+        }
+
+        var logger = loggerFactory.CreateLogger("TenantAdminEndpoints");
+        var traceId = AdminProblemDetailsWriter.ResolveTraceId(httpContext);
+
+        UpdateTenantAdminDataResult result;
+        try
+        {
+            result = await handler.HandleAsync(
+                new UpdateTenantAdminDataCommand(
+                    parsedTenantId.Value,
+                    hasName,
+                    name,
+                    hasContactEmail,
+                    contactEmail,
+                    expectedStamp),
+                cancellationToken);
+        }
+        catch (Exception ex) when (DatabaseExceptionClassifier.IsPostgreSqlUnavailable(ex))
+        {
+            logger.LogWarning(
+                "PostgreSQL unavailable during administrative operation={OperationType} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                "UpdateTenantAdminData",
+                actorSubjectId,
+                parsedTenantId.Value,
+                traceId);
+            await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
+            return;
+        }
+
+        switch (result.Status)
+        {
+            case UpdateTenantAdminDataStatus.Updated or UpdateTenantAdminDataStatus.NoChange when result.Tenant is not null:
+                logger.LogInformation(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId} TimestampUtc={TimestampUtc}.",
+                    "UpdateTenantAdminData",
+                    result.Status.ToString(),
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId,
+                    result.Tenant.UpdatedAtUtc);
+                await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
+                return;
+
+            case UpdateTenantAdminDataStatus.ValidationFailed when result.ValidationErrors is not null:
+                await WriteValidationErrorsAsync(
+                    httpContext,
+                    "https://vital.internal/problems/validation-error",
+                    "Validation failed",
+                    "One or more validation errors occurred while updating administrative tenant data.",
+                    "VALIDATION_ERROR",
+                    result.ValidationErrors);
+                return;
+
+            case UpdateTenantAdminDataStatus.NotFound:
+                await AdminProblemDetailsWriter.WriteNotFoundAsync(httpContext);
+                return;
+
+            case UpdateTenantAdminDataStatus.ConcurrencyConflict:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "UpdateTenantAdminData",
+                    "ConcurrencyConflict",
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteConcurrencyConflictAsync(httpContext);
+                return;
+
+            default:
+                await AdminProblemDetailsWriter.WriteInternalErrorAsync(httpContext);
+                return;
+        }
+    }
+
+    private static async Task UpdateTenantQuotaAsync(
+        string tenantId,
+        HttpContext httpContext,
+        IIdentityAccountVerifier identityVerifier,
+        UpdateTenantQuotaHandler handler,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        var parsedTenantId = await TryParseTenantRouteIdAsync(tenantId, httpContext);
+        if (parsedTenantId is null)
+        {
+            return;
+        }
+
+        var (ifMatchValid, expectedStamp) = await TryParseIfMatchAsync(httpContext);
+        if (!ifMatchValid)
+        {
+            return;
+        }
+
+        var (authorized, actorSubjectId) = await TryAuthorizeMutationAsync(httpContext, identityVerifier, cancellationToken);
+        if (!authorized)
+        {
+            return;
+        }
+
+        var (parseSuccess, requestModel, parseErrors) = await TryReadJsonRequestAsync<UpdateTenantQuotaHttpRequest>(
+            httpContext.Request,
+            "The request body must be a valid JSON object matching UpdateTenantQuotaRequest.",
+            cancellationToken);
+        if (!parseSuccess || requestModel is null)
+        {
+            await AdminProblemDetailsWriter.WriteValidationAsync(
+                httpContext,
+                "https://vital.internal/problems/invalid-request-body",
+                "Invalid request body",
+                "The request body must be a valid JSON object matching UpdateTenantQuotaRequest.",
+                "INVALID_REQUEST_BODY",
+                parseErrors);
+            return;
+        }
+
+        var logger = loggerFactory.CreateLogger("TenantAdminEndpoints");
+        var traceId = AdminProblemDetailsWriter.ResolveTraceId(httpContext);
+
+        UpdateTenantQuotaResult result;
+        try
+        {
+            result = await handler.HandleAsync(
+                new UpdateTenantQuotaCommand(parsedTenantId.Value, requestModel.MaxActiveAccounts, expectedStamp),
+                cancellationToken);
+        }
+        catch (Exception ex) when (DatabaseExceptionClassifier.IsPostgreSqlUnavailable(ex))
+        {
+            logger.LogWarning(
+                "PostgreSQL unavailable during administrative operation={OperationType} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                "UpdateTenantQuota",
+                actorSubjectId,
+                parsedTenantId.Value,
+                traceId);
+            await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
+            return;
+        }
+
+        switch (result.Status)
+        {
+            case UpdateTenantQuotaStatus.Updated or UpdateTenantQuotaStatus.NoChange when result.Tenant is not null:
+                logger.LogInformation(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} MaxActiveAccounts={MaxActiveAccounts} TraceId={TraceId} TimestampUtc={TimestampUtc}.",
+                    "UpdateTenantQuota",
+                    result.Status.ToString(),
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    result.Tenant.MaxActiveAccounts,
+                    traceId,
+                    result.Tenant.UpdatedAtUtc);
+                await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
+                return;
+
+            case UpdateTenantQuotaStatus.ValidationFailed when result.ValidationErrors is not null:
+                await WriteValidationErrorsAsync(
+                    httpContext,
+                    "https://vital.internal/problems/validation-error",
+                    "Validation failed",
+                    "One or more validation errors occurred while updating tenant quota.",
+                    "VALIDATION_ERROR",
+                    result.ValidationErrors);
+                return;
+
+            case UpdateTenantQuotaStatus.ReductionNotSupported:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "UpdateTenantQuota",
+                    "ReductionNotSupported",
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteQuotaReductionNotSupportedAsync(httpContext);
+                return;
+
+            case UpdateTenantQuotaStatus.NotFound:
+                await AdminProblemDetailsWriter.WriteNotFoundAsync(httpContext);
+                return;
+
+            case UpdateTenantQuotaStatus.ConcurrencyConflict:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "UpdateTenantQuota",
+                    "ConcurrencyConflict",
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteConcurrencyConflictAsync(httpContext);
+                return;
+
+            default:
+                await AdminProblemDetailsWriter.WriteInternalErrorAsync(httpContext);
+                return;
+        }
+    }
+
+    private static async Task SuspendTenantAsync(
+        string tenantId,
+        HttpContext httpContext,
+        IIdentityAccountVerifier identityVerifier,
+        SuspendTenantHandler handler,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        var parsedTenantId = await TryParseTenantRouteIdAsync(tenantId, httpContext);
+        if (parsedTenantId is null)
+        {
+            return;
+        }
+
+        var (ifMatchValid, expectedStamp) = await TryParseIfMatchAsync(httpContext);
+        if (!ifMatchValid)
+        {
+            return;
+        }
+
+        var (authorized, actorSubjectId) = await TryAuthorizeMutationAsync(httpContext, identityVerifier, cancellationToken);
+        if (!authorized)
+        {
+            return;
+        }
+
+        var logger = loggerFactory.CreateLogger("TenantAdminEndpoints");
+        var traceId = AdminProblemDetailsWriter.ResolveTraceId(httpContext);
+
+        SuspendTenantResult result;
+        try
+        {
+            result = await handler.HandleAsync(
+                new SuspendTenantCommand(parsedTenantId.Value, expectedStamp),
+                cancellationToken);
+        }
+        catch (Exception ex) when (DatabaseExceptionClassifier.IsPostgreSqlUnavailable(ex))
+        {
+            logger.LogWarning(
+                "PostgreSQL unavailable during administrative operation={OperationType} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                "SuspendTenant",
+                actorSubjectId,
+                parsedTenantId.Value,
+                traceId);
+            await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
+            return;
+        }
+
+        switch (result.Status)
+        {
+            case SuspendTenantStatus.Suspended or SuspendTenantStatus.AlreadySuspended when result.Tenant is not null:
+                logger.LogInformation(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} OperationalState={OperationalState} TraceId={TraceId} TimestampUtc={TimestampUtc}.",
+                    "SuspendTenant",
+                    result.Status.ToString(),
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    result.Tenant.OperationalStateCode,
+                    traceId,
+                    result.Tenant.UpdatedAtUtc);
+                await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
+                return;
+
+            case SuspendTenantStatus.NotFound:
+                await AdminProblemDetailsWriter.WriteNotFoundAsync(httpContext);
+                return;
+
+            case SuspendTenantStatus.InvalidStateTransition:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "SuspendTenant",
+                    "InvalidStateTransition",
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteStateConflictAsync(
+                    httpContext,
+                    "https://vital.internal/problems/invalid-tenant-state-transition",
+                    "Invalid tenant state transition",
+                    result.Reason ?? "Tenant state cannot transition to SUSPENDIDA.",
+                    "INVALID_TENANT_STATE_TRANSITION");
+                return;
+
+            case SuspendTenantStatus.ConcurrencyConflict:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "SuspendTenant",
+                    "ConcurrencyConflict",
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteConcurrencyConflictAsync(httpContext);
+                return;
+
+            default:
+                await AdminProblemDetailsWriter.WriteInternalErrorAsync(httpContext);
+                return;
+        }
+    }
+
+    private static async Task ReactivateTenantAsync(
+        string tenantId,
+        HttpContext httpContext,
+        IIdentityAccountVerifier identityVerifier,
+        ReactivateTenantHandler handler,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        var parsedTenantId = await TryParseTenantRouteIdAsync(tenantId, httpContext);
+        if (parsedTenantId is null)
+        {
+            return;
+        }
+
+        var (ifMatchValid, expectedStamp) = await TryParseIfMatchAsync(httpContext);
+        if (!ifMatchValid)
+        {
+            return;
+        }
+
+        var (authorized, actorSubjectId) = await TryAuthorizeMutationAsync(httpContext, identityVerifier, cancellationToken);
+        if (!authorized)
+        {
+            return;
+        }
+
+        var logger = loggerFactory.CreateLogger("TenantAdminEndpoints");
+        var traceId = AdminProblemDetailsWriter.ResolveTraceId(httpContext);
+
+        ReactivateTenantResult result;
+        try
+        {
+            result = await handler.HandleAsync(
+                new ReactivateTenantCommand(parsedTenantId.Value, expectedStamp),
+                cancellationToken);
+        }
+        catch (Exception ex) when (DatabaseExceptionClassifier.IsPostgreSqlUnavailable(ex))
+        {
+            logger.LogWarning(
+                "PostgreSQL unavailable during administrative operation={OperationType} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                "ReactivateTenant",
+                actorSubjectId,
+                parsedTenantId.Value,
+                traceId);
+            await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
+            return;
+        }
+
+        switch (result.Status)
+        {
+            case ReactivateTenantStatus.Reactivated or ReactivateTenantStatus.AlreadyActive when result.Tenant is not null:
+                logger.LogInformation(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} OperationalState={OperationalState} TraceId={TraceId} TimestampUtc={TimestampUtc}.",
+                    "ReactivateTenant",
+                    result.Status.ToString(),
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    result.Tenant.OperationalStateCode,
+                    traceId,
+                    result.Tenant.UpdatedAtUtc);
+                await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
+                return;
+
+            case ReactivateTenantStatus.NotFound:
+                await AdminProblemDetailsWriter.WriteNotFoundAsync(httpContext);
+                return;
+
+            case ReactivateTenantStatus.InvalidStateTransition:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "ReactivateTenant",
+                    "InvalidStateTransition",
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteStateConflictAsync(
+                    httpContext,
+                    "https://vital.internal/problems/invalid-tenant-state-transition",
+                    "Invalid tenant state transition",
+                    result.Reason ?? "Tenant state cannot transition to ACTIVA through administrative reactivation.",
+                    "INVALID_TENANT_STATE_TRANSITION");
+                return;
+
+            case ReactivateTenantStatus.PrerequisiteUnmet:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "ReactivateTenant",
+                    "PrerequisiteUnmet",
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteStateConflictAsync(
+                    httpContext,
+                    "https://vital.internal/problems/tenant-reactivation-prerequisite-unmet",
+                    "Reactivation prerequisite unmet",
+                    result.Reason ?? "Tenant does not satisfy reactivation prerequisites.",
+                    "TENANT_REACTIVATION_PREREQUISITE_UNMET");
+                return;
+
+            case ReactivateTenantStatus.ConcurrencyConflict:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "ReactivateTenant",
+                    "ConcurrencyConflict",
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteConcurrencyConflictAsync(httpContext);
+                return;
+
+            default:
+                await AdminProblemDetailsWriter.WriteInternalErrorAsync(httpContext);
+                return;
+        }
+    }
+
+    private static async Task<Guid?> TryParseTenantRouteIdAsync(string tenantId, HttpContext httpContext)
+    {
+        if (!Guid.TryParse(tenantId, out var parsedTenantId) || parsedTenantId == Guid.Empty)
+        {
+            await AdminProblemDetailsWriter.WriteInvalidTenantIdAsync(httpContext);
+            return null;
+        }
+
+        return parsedTenantId;
+    }
+
+    private static async Task<(bool Valid, Guid? ExpectedStamp)> TryParseIfMatchAsync(HttpContext httpContext)
+    {
+        if (!httpContext.Request.Headers.TryGetValue("If-Match", out var values))
+        {
+            return (true, null);
+        }
+
+        if (values.Count != 1)
+        {
+            await AdminProblemDetailsWriter.WriteInvalidIfMatchAsync(httpContext);
+            return (false, null);
+        }
+
+        var raw = values[0]?.Trim();
+        if (string.IsNullOrEmpty(raw)
+            || raw.Length < 3
+            || raw[0] != '"'
+            || raw[^1] != '"'
+            || !Guid.TryParse(raw[1..^1], out var parsedStamp)
+            || parsedStamp == Guid.Empty)
+        {
+            await AdminProblemDetailsWriter.WriteInvalidIfMatchAsync(httpContext);
+            return (false, null);
+        }
+
+        return (true, parsedStamp);
+    }
+
+    private static async Task<(bool Authorized, Guid ActorSubjectId)> TryAuthorizeMutationAsync(
+        HttpContext httpContext,
+        IIdentityAccountVerifier identityVerifier,
+        CancellationToken cancellationToken)
+    {
+        if (!AdminIdentityClaimsValidator.TryGetSubjectId(httpContext.User, out var actorSubjectId)
+            || !TryExtractBearerToken(httpContext.Request, out var bearerToken))
+        {
+            await AdminProblemDetailsWriter.WriteUnauthorizedAsync(httpContext);
+            return (false, Guid.Empty);
+        }
+
+        var verified = await VerifySuperAdminOutcomeAsync(httpContext, identityVerifier, actorSubjectId, bearerToken, cancellationToken);
+        return (verified, verified ? actorSubjectId : Guid.Empty);
+    }
+
+    private static async Task<bool> VerifySuperAdminOutcomeAsync(
+        HttpContext httpContext,
+        IIdentityAccountVerifier identityVerifier,
+        Guid actorSubjectId,
+        string bearerToken,
+        CancellationToken cancellationToken)
+    {
+        var verificationOutcome = await identityVerifier.VerifySuperAdminAsync(
+            actorSubjectId,
+            bearerToken,
+            cancellationToken);
+
+        switch (verificationOutcome)
+        {
+            case IdentityAccountVerificationOutcome.Verified:
+                return true;
+            case IdentityAccountVerificationOutcome.Unauthorized:
+                await AdminProblemDetailsWriter.WriteUnauthorizedAsync(httpContext);
+                return false;
+            case IdentityAccountVerificationOutcome.Forbidden:
+                await AdminProblemDetailsWriter.WriteForbiddenAsync(httpContext);
+                return false;
+            default:
+                await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
+                return false;
+        }
+    }
+
+    private static async Task WriteDetailsResponseAsync(
+        HttpContext httpContext,
+        int statusCode,
+        TenantDetails details,
+        CancellationToken cancellationToken)
+    {
         var responseBody = TenantAdminHttpMapper.ToDetailsResponse(details);
-        httpContext.Response.StatusCode = StatusCodes.Status200OK;
+        httpContext.Response.StatusCode = statusCode;
+        if (details.ConcurrencyStamp != Guid.Empty)
+        {
+            httpContext.Response.Headers.ETag = $"\"{details.ConcurrencyStamp:D}\"";
+        }
+
         await httpContext.Response.WriteAsJsonAsync(
             responseBody,
             AdminHttpJsonOptions.Default,
             "application/json; charset=utf-8",
             cancellationToken);
+    }
+
+    private static Task WriteValidationErrorsAsync(
+        HttpContext httpContext,
+        string type,
+        string title,
+        string detail,
+        string code,
+        IReadOnlyList<TenantValidationError> domainErrors)
+    {
+        var errors = domainErrors
+            .Select(err => new ValidationErrorItemResponse(
+                TenantAdminHttpMapper.ToCamelCaseField(err.Field),
+                err.Code,
+                err.Message))
+            .ToArray();
+
+        return AdminProblemDetailsWriter.WriteValidationAsync(
+            httpContext,
+            type,
+            title,
+            detail,
+            code,
+            errors);
     }
 
     private static bool TryExtractBearerToken(HttpRequest request, out string token)
@@ -270,8 +825,19 @@ internal static class TenantAdminEndpoints
         return !string.IsNullOrWhiteSpace(token);
     }
 
-    private static async Task<(bool Success, CreateTenantHttpRequest? Request, IReadOnlyList<ValidationErrorItemResponse> Errors)>
-        TryReadCreateRequestAsync(HttpRequest request, CancellationToken cancellationToken)
+    private static Task<(bool Success, CreateTenantHttpRequest? Request, IReadOnlyList<ValidationErrorItemResponse> Errors)>
+        TryReadCreateRequestAsync(HttpRequest request, CancellationToken cancellationToken) =>
+        TryReadJsonRequestAsync<CreateTenantHttpRequest>(
+            request,
+            "The request body must be a valid JSON object matching CreateTenantRequest.",
+            cancellationToken);
+
+    private static async Task<(bool Success, TRequest? Request, IReadOnlyList<ValidationErrorItemResponse> Errors)>
+        TryReadJsonRequestAsync<TRequest>(
+            HttpRequest request,
+            string malformedHint,
+            CancellationToken cancellationToken)
+        where TRequest : class
     {
         if (request.ContentType is null
             || !request.ContentType.Contains("application/json", StringComparison.OrdinalIgnoreCase))
@@ -284,7 +850,7 @@ internal static class TenantAdminEndpoints
 
         try
         {
-            var parsed = await JsonSerializer.DeserializeAsync<CreateTenantHttpRequest>(
+            var parsed = await JsonSerializer.DeserializeAsync<TRequest>(
                 request.Body,
                 AdminHttpJsonOptions.Default,
                 cancellationToken);
@@ -294,7 +860,7 @@ internal static class TenantAdminEndpoints
                 return (
                     false,
                     null,
-                    [new ValidationErrorItemResponse("body", "required", "Request body cannot be null or empty.")]);
+                    [new ValidationErrorItemResponse("body", "required", malformedHint)]);
             }
 
             return (true, parsed, []);
@@ -305,6 +871,117 @@ internal static class TenantAdminEndpoints
                 false,
                 null,
                 [new ValidationErrorItemResponse("body", "format", "Request body contains malformed JSON, unknown fields, or incompatible value types.")]);
+        }
+    }
+
+    private static async Task<(bool Success, bool HasName, string? Name, bool HasContactEmail, string? ContactEmail, IReadOnlyList<ValidationErrorItemResponse> Errors)>
+        TryReadPatchAdminRequestAsync(HttpRequest request, CancellationToken cancellationToken)
+    {
+        if (request.ContentType is null
+            || !request.ContentType.Contains("application/json", StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "content_type", "Content-Type must be application/json.")]);
+        }
+
+        if (request.ContentLength is > MaxPatchBodyBytes)
+        {
+            return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "length", "Request body exceeds maximum allowed size.")]);
+        }
+
+        using var ms = new MemoryStream();
+        var buffer = new byte[4096];
+        var total = 0;
+        int read;
+        while ((read = await request.Body.ReadAsync(buffer, cancellationToken)) > 0)
+        {
+            total += read;
+            if (total > MaxPatchBodyBytes)
+            {
+                return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "length", "Request body exceeds maximum allowed size.")]);
+            }
+
+            ms.Write(buffer, 0, read);
+        }
+
+        if (total == 0)
+        {
+            return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "required", "Request body cannot be empty.")]);
+        }
+
+        try
+        {
+            var reader = new Utf8JsonReader(ms.GetBuffer().AsSpan(0, total), StrictPatchJsonOptions);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            {
+                return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "format", "Request body must be a JSON object.")]);
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            bool hasName = false, hasContactEmail = false;
+            string? name = null, contactEmail = null;
+
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.EndObject)
+                {
+                    if (reader.Read())
+                    {
+                        return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "format", "Request body contains trailing JSON tokens.")]);
+                    }
+
+                    return (hasName || hasContactEmail)
+                        ? (true, hasName, name, hasContactEmail, contactEmail, [])
+                        : (false, false, null, false, null, [new ValidationErrorItemResponse("body", "required", "At least one administrative field (name or contactEmail) must be provided.")]);
+                }
+
+                if (reader.TokenType != JsonTokenType.PropertyName)
+                {
+                    return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "format", "Invalid JSON object structure.")]);
+                }
+
+                var propertyName = reader.GetString() ?? string.Empty;
+                if (!seen.Add(propertyName))
+                {
+                    return (false, false, null, false, null, [new ValidationErrorItemResponse(propertyName, "duplicate", "Duplicate JSON property is not allowed.")]);
+                }
+
+                if (!reader.Read())
+                {
+                    return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "format", "JSON property value is missing.")]);
+                }
+
+                switch (propertyName)
+                {
+                    case "name":
+                        if (reader.TokenType != JsonTokenType.String)
+                        {
+                            return (false, false, null, false, null, [new ValidationErrorItemResponse("name", "type", "name must be a non-null string when provided; omit the field to keep unchanged.")]);
+                        }
+
+                        hasName = true;
+                        name = reader.GetString();
+                        break;
+
+                    case "contactEmail":
+                        if (reader.TokenType != JsonTokenType.String)
+                        {
+                            return (false, false, null, false, null, [new ValidationErrorItemResponse("contactEmail", "type", "contactEmail must be a non-null string when provided; omit the field to keep unchanged.")]);
+                        }
+
+                        hasContactEmail = true;
+                        contactEmail = reader.GetString();
+                        break;
+
+                    default:
+                        return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "unknown_field", $"Field '{propertyName}' is not permitted on PATCH /v1/tenants/{{tenantId}}.")]);
+                }
+            }
+
+            return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "format", "Incomplete JSON object.")]);
+        }
+        catch (JsonException)
+        {
+            return (false, false, null, false, null, [new ValidationErrorItemResponse("body", "format", "Request body contains malformed JSON.")]);
         }
     }
 
