@@ -1,44 +1,32 @@
-using System.Text.Json;
-using Microsoft.AspNetCore.Diagnostics.HealthChecks;
-using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Saas.Platform.Api;
+using Saas.Platform.Api.Features.Provisioning;
 
-var builder = WebApplication.CreateBuilder(args);
-
-builder.Services
-    .AddHealthChecks()
-    .AddCheck("self", () => HealthCheckResult.Healthy("Process is running."), tags: ["live", "ready"]);
-
-var app = builder.Build();
-
-app.MapHealthChecks("/health/live", new HealthCheckOptions
+var runtimeMode = PlatformHostFactory.ResolveRuntimeMode(args);
+if (runtimeMode == PlatformRuntimeMode.ResumeOperation)
 {
-    Predicate = check => check.Tags.Contains("live"),
-    ResponseWriter = (context, report) => WriteHealthResponseAsync(context, report, probe: "live", scope: "process-only")
-});
-
-app.MapHealthChecks("/health/ready", new HealthCheckOptions
-{
-    Predicate = check => check.Tags.Contains("ready"),
-    ResponseWriter = (context, report) => WriteHealthResponseAsync(context, report, probe: "ready", scope: "process-only")
-});
-
-app.Logger.LogInformation("Saas.Platform.Api initialized with technical health endpoints.");
-
-app.Run();
-
-static Task WriteHealthResponseAsync(HttpContext context, HealthReport report, string probe, string scope)
-{
-    context.Response.ContentType = "application/json; charset=utf-8";
-
-    var payload = new
+    if (!PlatformHostFactory.TryResolveOperationIdArg(args, out var operationId))
     {
-        status = report.Status.ToString(),
-        service = "saas-platform",
-        probe,
-        scope
-    };
+        Console.Error.WriteLine("Missing or invalid --operation-id=<uuid> for --mode=resume-operation.");
+        Environment.ExitCode = 1;
+        return;
+    }
 
-    return context.Response.WriteAsync(JsonSerializer.Serialize(payload), context.RequestAborted);
+    using var resumeHost = PlatformHostFactory.CreateResumeOperationHost(args);
+    await using var scope = resumeHost.Services.CreateAsyncScope();
+    var handler = scope.ServiceProvider.GetRequiredService<ResumeProvisioningOperationHandler>();
+    var result = await handler.HandleAsync(operationId, CancellationToken.None);
+    Environment.ExitCode = result.Resumed ? 0 : 1;
+    return;
 }
+
+if (runtimeMode == PlatformRuntimeMode.Worker)
+{
+    using var workerHost = PlatformHostFactory.CreateWorkerHost(args);
+    await workerHost.RunAsync();
+    return;
+}
+
+await using var apiApp = PlatformHostFactory.CreateApiApplication(args);
+await apiApp.RunAsync();
 
 public partial class Program;
