@@ -30,7 +30,7 @@ namespace Saas.Platform.Tests;
 public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture fixture)
     : IClassFixture<PostgreSqlFixture>, IDisposable
 {
-    private const string InternalGrpcKey = "plat07-internal-grpc-key-0123456789";
+    private static readonly string InternalGrpcKey = InternalGrpcTestPkiBundle.GenerateCredential();
 
     private static readonly Method<GetTenantAccessStateRequest, GetTenantAccessStateResponse> GetTenantAccessStateMethod =
         new(
@@ -728,6 +728,7 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
         CancellationToken ct)
     {
         var (httpPort, grpcPort) = AllocateTwoDistinctPorts();
+        var pki = InternalGrpcTestPkiBundle.Create();
         var app = PlatformHostFactory.CreateApiApplication(
             [
                 $"--ConnectionStrings:PlatformDatabase={dbConn}",
@@ -738,7 +739,9 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
                 "--IdentityAuth:TimeoutSeconds=3",
                 "--InternalGrpc:Enabled=true",
                 $"--InternalGrpc:Port={grpcPort}",
-                $"--InternalGrpc:InternalServiceKey={InternalGrpcKey}"
+                $"--InternalGrpc:ServerCertificatePath={pki.ServerCertificatePath}",
+                $"--InternalGrpc:ServerPrivateKeyPath={pki.ServerPrivateKeyPath}",
+                $"--InternalGrpc:Consumers:Identity:ServiceKey={InternalGrpcKey}"
             ],
             builder =>
             {
@@ -748,8 +751,8 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
 
         await app.StartAsync(ct);
         var httpClient = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{httpPort}") };
-        var grpcChannel = GrpcChannel.ForAddress($"http://127.0.0.1:{grpcPort}");
-        return new Plat07TestHost(app, httpClient, grpcChannel);
+        var grpcChannel = pki.CreateTrustedChannel(grpcPort);
+        return new Plat07TestHost(app, httpClient, grpcChannel, pki);
     }
 
     private static StubIdentityHttpHandler CreateActiveSuperAdminStub(Guid subjectId) =>
@@ -821,7 +824,7 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
         return (httpPort, grpcPort);
     }
 
-    private sealed class Plat07TestHost(Microsoft.AspNetCore.Builder.WebApplication app, HttpClient httpClient, GrpcChannel grpcChannel) : IAsyncDisposable
+    private sealed class Plat07TestHost(Microsoft.AspNetCore.Builder.WebApplication app, HttpClient httpClient, GrpcChannel grpcChannel, InternalGrpcTestPkiBundle pki) : IAsyncDisposable
     {
         private readonly CallInvoker _invoker = grpcChannel.CreateCallInvoker();
         public HttpClient HttpClient { get; } = httpClient;
@@ -838,6 +841,7 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
             grpcChannel.Dispose();
             await app.StopAsync();
             await app.DisposeAsync();
+            pki.Dispose();
         }
     }
 

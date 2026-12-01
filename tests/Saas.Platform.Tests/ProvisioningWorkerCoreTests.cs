@@ -117,12 +117,17 @@ public sealed class ProvisioningWorkerCoreTests
     [Fact]
     public void WorkerHost_DoesNotRegisterGrpcServerOrTenantAccessServices_EvenIfEnabledInArgs()
     {
+        using var pki = InternalGrpcTestPkiBundle.Create();
+        var identityKey = InternalGrpcTestPkiBundle.GenerateCredential();
+
         using var host = PlatformHostFactory.CreateWorkerHost(
             [
                 "--ConnectionStrings:PlatformDatabase=Host=localhost;Port=5432;Database=saas_platform_design;Username=postgres",
                 "--InternalGrpc:Enabled=true",
                 "--InternalGrpc:Port=8092",
-                "--InternalGrpc:InternalServiceKey=SyntheticTestOnlyServiceKey123!"
+                $"--InternalGrpc:ServerCertificatePath={pki.ServerCertificatePath}",
+                $"--InternalGrpc:ServerPrivateKeyPath={pki.ServerPrivateKeyPath}",
+                $"--InternalGrpc:Consumers:Identity:ServiceKey={identityKey}"
             ]);
 
         Assert.Null(host.Services.GetService<IServer>());
@@ -132,22 +137,45 @@ public sealed class ProvisioningWorkerCoreTests
     }
 
     [Fact]
-    public void InternalGrpcOptions_ValidatesKeyAndPortAndMatchesInConstantTime()
+    public void InternalGrpcOptions_ValidatesTlsConsumersAndAuthenticatesInConstantTime()
     {
         var disabled = new InternalGrpcOptions { Enabled = false };
         disabled.ValidateWhenEnabled(8080);
 
-        var missingKey = new InternalGrpcOptions { Enabled = true, Port = 8092, InternalServiceKey = "" };
-        Assert.Throws<InvalidOperationException>(() => missingKey.ValidateWhenEnabled(8080));
+        using var pki = InternalGrpcTestPkiBundle.Create();
+        var identityKey = InternalGrpcTestPkiBundle.GenerateCredential();
+        var clinicalKey = InternalGrpcTestPkiBundle.GenerateCredential();
 
-        var shortKey = new InternalGrpcOptions { Enabled = true, Port = 8092, InternalServiceKey = "short-key" };
-        Assert.Throws<InvalidOperationException>(() => shortKey.ValidateWhenEnabled(8080));
+        var missingConsumers = new InternalGrpcOptions
+        {
+            Enabled = true,
+            Port = 8092,
+            ServerCertificatePath = pki.ServerCertificatePath,
+            ServerPrivateKeyPath = pki.ServerPrivateKeyPath
+        };
+        Assert.Throws<InvalidOperationException>(() => missingConsumers.ValidateWhenEnabled(8080));
+
+        var missingTls = new InternalGrpcOptions
+        {
+            Enabled = true,
+            Port = 8092,
+            Consumers =
+            {
+                [InternalGrpcOptions.IdentityConsumerId] = new() { ServiceKey = identityKey }
+            }
+        };
+        Assert.Throws<InvalidOperationException>(() => missingTls.ValidateWhenEnabled(8080));
 
         var samePort = new InternalGrpcOptions
         {
             Enabled = true,
             Port = 8080,
-            InternalServiceKey = "SyntheticTestOnlyServiceKey123!"
+            ServerCertificatePath = pki.ServerCertificatePath,
+            ServerPrivateKeyPath = pki.ServerPrivateKeyPath,
+            Consumers =
+            {
+                [InternalGrpcOptions.IdentityConsumerId] = new() { ServiceKey = identityKey }
+            }
         };
         Assert.Throws<InvalidOperationException>(() => samePort.ValidateWhenEnabled(8080));
 
@@ -155,11 +183,20 @@ public sealed class ProvisioningWorkerCoreTests
         {
             Enabled = true,
             Port = 8092,
-            InternalServiceKey = "SyntheticTestOnlyServiceKey123!"
+            ServerCertificatePath = pki.ServerCertificatePath,
+            ServerPrivateKeyPath = pki.ServerPrivateKeyPath,
+            Consumers =
+            {
+                [InternalGrpcOptions.IdentityConsumerId] = new() { ServiceKey = identityKey },
+                [InternalGrpcOptions.ClinicalConsumerId] = new() { ServiceKey = clinicalKey }
+            }
         };
         valid.ValidateWhenEnabled(8080);
-        Assert.True(valid.MatchesServiceKey("SyntheticTestOnlyServiceKey123!"));
-        Assert.False(valid.MatchesServiceKey("SyntheticTestOnlyServiceKey123?"));
-        Assert.False(valid.MatchesServiceKey(null));
+
+        var authenticator = InternalGrpcConsumerAuthenticator.Create(valid);
+        Assert.Equal(InternalGrpcOptions.IdentityConsumerId, authenticator.Authenticate(identityKey));
+        Assert.Equal(InternalGrpcOptions.ClinicalConsumerId, authenticator.Authenticate(clinicalKey));
+        Assert.Null(authenticator.Authenticate(InternalGrpcTestPkiBundle.GenerateCredential()));
+        Assert.Null(authenticator.Authenticate(null));
     }
 }
