@@ -74,6 +74,7 @@ public sealed partial class Tenant
         CreatedAtUtc = createdAtUtc;
         UpdatedAtUtc = createdAtUtc;
         ConcurrencyStamp = concurrencyStamp;
+        UsesBilling = false;
     }
 
     public Guid Id { get; private set; }
@@ -93,6 +94,8 @@ public sealed partial class Tenant
     public DateOnly? ValidUntil { get; private set; }
 
     public TenantOperationalState OperationalState { get; private set; } = TenantOperationalState.PendienteAdmin;
+
+    public bool? UsesBilling { get; private set; }
 
     public CommercialValidityStatus EvaluateCommercialValidity(DateTimeOffset utcNow) =>
         TenantCommercialValidityEvaluator.EvaluateStatus(PlanId, ValidFrom, ValidUntil, utcNow);
@@ -696,6 +699,23 @@ public sealed partial class Tenant
         status = TenantReactivationStatus.Reactivated;
         failureReason = null;
         return true;
+    }
+
+    public void UpdateBillingApplicability(
+        bool usesBilling,
+        DateTimeOffset updatedAtUtc,
+        out bool changed)
+    {
+        if (UsesBilling == usesBilling)
+        {
+            changed = false;
+            return;
+        }
+
+        UsesBilling = usesBilling;
+        UpdatedAtUtc = updatedAtUtc.ToUniversalTime();
+        ConcurrencyStamp = Guid.NewGuid();
+        changed = true;
     }
 
     private bool HasCoherentCompletedInitialProvisioning(

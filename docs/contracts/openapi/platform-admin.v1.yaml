@@ -385,6 +385,52 @@ paths:
           $ref: '#/components/responses/QuotaReductionNotSupported'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/tenants/{tenantId}/billing-applicability:
+    put:
+      tags:
+        - Tenants
+      summary: Configurar administrativamente la aplicabilidad de Billing (`UsesBilling`)
+      description: |
+        Establece de forma explícita si una clínica tiene habilitado el módulo de Billing (`usesBilling`),
+        de manera independiente al plan contratado. Una solicitud con el mismo valor devuelve `200 OK`
+        sin modificar marcas temporales. Las clínicas heredadas con `usesBilling = null` requieren
+        configuración explícita antes de que Billing pueda autorizar operaciones.
+      operationId: updateTenantBillingApplicability
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+        - $ref: '#/components/parameters/ExpectedTenantVersionRequired'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTenantBillingApplicabilityRequest'
+      responses:
+        '200':
+          description: Aplicabilidad de Billing actualizada o sin cambios.
+          headers:
+            X-Tenant-Version:
+              $ref: '#/components/headers/TenantVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantDetailsResponse'
+        '400':
+          $ref: '#/components/responses/ValidationBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '409':
+          description: Conflicto de concurrencia (`CONCURRENCY_CONFLICT`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/tenants/{tenantId}/suspend:
     post:
       tags:
@@ -825,6 +871,15 @@ components:
           format: int32
           minimum: 1
           example: 40
+    UpdateTenantBillingApplicabilityRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - usesBilling
+      properties:
+        usesBilling:
+          type: boolean
+          example: true
     CommercialValidityStatus:
       type: string
       enum:
@@ -1193,6 +1248,10 @@ components:
           description: Marca temporal ISO-8601 en UTC (`Z`).
         initialProvisioning:
           $ref: '#/components/schemas/TenantProvisioningSummaryResponse'
+        usesBilling:
+          type: boolean
+          nullable: true
+          description: Indica si la clínica tiene habilitado el módulo de Billing (independiente del plan contratado; `false` por defecto en altas nuevas y `null` en clínicas heredadas sin configuración explícita).
     TenantListItem:
       type: object
       additionalProperties: false
@@ -1207,6 +1266,7 @@ components:
         - manualInterventionRequired
         - createdAtUtc
         - updatedAtUtc
+        - usesBilling
       properties:
         id:
           type: string
@@ -1249,6 +1309,10 @@ components:
           type: string
           format: date-time
           description: Marca temporal ISO-8601 en UTC (`Z`).
+        usesBilling:
+          type: boolean
+          nullable: true
+          description: Indica si la clínica tiene habilitado el módulo de Billing (`false` en altas nuevas; `null` en clínicas heredadas sin configuración explícita).
     TenantListResponse:
       type: object
       additionalProperties: false

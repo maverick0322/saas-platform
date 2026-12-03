@@ -73,6 +73,8 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
         Assert.False(byUuid.MayAuthenticate);
         Assert.Equal(18, byUuid.MaxActiveAccounts);
         Assert.Equal("2026-11-24T12:30:15.0000000-06:00", byUuid.EvaluatedAtGmt6);
+        Assert.True(byUuid.HasUsesBilling);
+        Assert.False(byUuid.UsesBilling);
 
         // 2. Lookup by unnormalized slug
         var bySlug = await host.CallAsync(
@@ -82,7 +84,7 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
 
         Assert.Equal(byUuid, bySlug);
 
-        // Verify response descriptor only contains the 7 frozen contract fields (no contact/admin/clinical data)
+        // Verify response descriptor only contains the 8 contract fields (no contact/admin/clinical data)
         var fieldNames = GetTenantAccessStateResponse.Descriptor.Fields.InDeclarationOrder()
             .Select(f => f.Name)
             .ToArray();
@@ -94,7 +96,8 @@ public sealed class TenantAccessGrpcIntegrationTests(PostgreSqlFixture fixture)
                 "state",
                 "may_authenticate",
                 "max_active_accounts",
-                "evaluated_at_gmt6"
+                "evaluated_at_gmt6",
+                "uses_billing"
             ],
             fieldNames);
 

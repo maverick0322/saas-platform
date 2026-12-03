@@ -35,7 +35,8 @@ public sealed class GetTenantAccessStateHandler(
                     tenant.MaxActiveAccounts,
                     tenant.PlanId,
                     tenant.ValidFrom,
-                    tenant.ValidUntil
+                    tenant.ValidUntil,
+                    tenant.UsesBilling
                 })
                 .SingleOrDefaultAsync(cancellationToken)
             : await tenants
@@ -49,7 +50,8 @@ public sealed class GetTenantAccessStateHandler(
                     tenant.MaxActiveAccounts,
                     tenant.PlanId,
                     tenant.ValidFrom,
-                    tenant.ValidUntil
+                    tenant.ValidUntil,
+                    tenant.UsesBilling
                 })
                 .SingleOrDefaultAsync(cancellationToken);
 
@@ -79,6 +81,7 @@ public sealed class GetTenantAccessStateHandler(
             State: row.OperationalState,
             MayAuthenticate: mayAuthenticate,
             MaxActiveAccounts: row.MaxActiveAccounts.Value,
-            EvaluatedAtGmt6: evaluatedAtGmt6));
+            EvaluatedAtGmt6: evaluatedAtGmt6,
+            UsesBilling: row.UsesBilling));
     }
 }
