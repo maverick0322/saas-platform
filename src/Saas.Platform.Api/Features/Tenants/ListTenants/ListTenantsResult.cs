@@ -12,7 +12,8 @@ public sealed record TenantListItemSummary(
     ProvisioningOperationStatus? ProvisioningStatus,
     bool ManualInterventionRequired,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    bool? UsesBilling = null);
 
 public sealed record ListTenantsResult(
     IReadOnlyList<TenantListItemSummary> Items,

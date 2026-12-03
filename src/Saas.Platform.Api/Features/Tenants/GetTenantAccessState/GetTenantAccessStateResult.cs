@@ -16,7 +16,8 @@ public sealed record TenantAccessStateSnapshot(
     TenantOperationalState State,
     bool MayAuthenticate,
     int MaxActiveAccounts,
-    string EvaluatedAtGmt6);
+    string EvaluatedAtGmt6,
+    bool? UsesBilling = null);
 
 public sealed record GetTenantAccessStateResult(
     GetTenantAccessStateStatus Status,

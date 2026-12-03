@@ -47,16 +47,7 @@ internal sealed class TenantAccessGrpcService(
                 StatusCode.FailedPrecondition,
                 "TENANT_QUOTA_NOT_CONFIGURED: Tenant active account quota is not configured.")),
 
-            GetTenantAccessStateStatus.Found when result.Tenant is not null => new GetTenantAccessStateResponse
-            {
-                TenantId = result.Tenant.TenantId.ToString("D"),
-                Slug = result.Tenant.Slug,
-                Name = result.Tenant.Name,
-                State = MapOperationalState(result.Tenant.State),
-                MayAuthenticate = result.Tenant.MayAuthenticate,
-                MaxActiveAccounts = result.Tenant.MaxActiveAccounts,
-                EvaluatedAtGmt6 = result.Tenant.EvaluatedAtGmt6
-            },
+            GetTenantAccessStateStatus.Found when result.Tenant is not null => CreateFoundResponse(result.Tenant),
 
             _ => throw new RpcException(new Status(
                 StatusCode.Internal,
@@ -145,6 +136,28 @@ internal sealed class TenantAccessGrpcService(
         DomainState.Suspendida => ProtoState.Suspendida,
         _ => ProtoState.Unspecified
     };
+
+    private static GetTenantAccessStateResponse CreateFoundResponse(TenantAccessStateSnapshot tenant)
+    {
+        var response = new GetTenantAccessStateResponse
+        {
+            TenantId = tenant.TenantId.ToString("D"),
+            Slug = tenant.Slug,
+            Name = tenant.Name,
+            State = MapOperationalState(tenant.State),
+            MayAuthenticate = tenant.MayAuthenticate,
+            MaxActiveAccounts = tenant.MaxActiveAccounts,
+            EvaluatedAtGmt6 = tenant.EvaluatedAtGmt6
+        };
+
+        // Las clínicas heredadas sin configuración explícita mantienen UsesBilling=null para que Billing falle cerrado (HasUsesBilling=false).
+        if (tenant.UsesBilling is { } usesBilling)
+        {
+            response.UsesBilling = usesBilling;
+        }
+
+        return response;
+    }
 
     private static bool IsPersistenceUnavailable(Exception exception) =>
         exception is DbException or TimeoutException

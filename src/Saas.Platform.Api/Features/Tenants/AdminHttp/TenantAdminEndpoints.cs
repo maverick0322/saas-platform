@@ -9,6 +9,7 @@ using Saas.Platform.Api.Features.Tenants.ReactivateTenant;
 using Saas.Platform.Api.Features.Tenants.RegisterTenant;
 using Saas.Platform.Api.Features.Tenants.SuspendTenant;
 using Saas.Platform.Api.Features.Tenants.UpdateTenantAdminData;
+using Saas.Platform.Api.Features.Tenants.UpdateTenantBillingApplicability;
 using Saas.Platform.Api.Features.Tenants.UpdateTenantQuota;
 
 namespace Saas.Platform.Api.Features.Tenants.AdminHttp;
@@ -35,6 +36,7 @@ internal static class TenantAdminEndpoints
         group.MapGet("/{tenantId}", GetTenantByIdAsync);
         group.MapPatch("/{tenantId}", UpdateTenantAdminDataAsync);
         group.MapPut("/{tenantId}/quota", UpdateTenantQuotaAsync);
+        group.MapPut("/{tenantId}/billing-applicability", UpdateTenantBillingApplicabilityAsync);
         group.MapPost("/{tenantId}/suspend", SuspendTenantAsync);
         group.MapPost("/{tenantId}/reactivate", ReactivateTenantAsync);
 
@@ -331,6 +333,116 @@ internal static class TenantAdminEndpoints
                 logger.LogWarning(
                     "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
                     "UpdateTenantAdminData",
+                    "ConcurrencyConflict",
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteConcurrencyConflictAsync(httpContext);
+                return;
+
+            default:
+                await AdminProblemDetailsWriter.WriteInternalErrorAsync(httpContext);
+                return;
+        }
+    }
+
+    private static async Task UpdateTenantBillingApplicabilityAsync(
+        string tenantId,
+        HttpContext httpContext,
+        IIdentityAccountVerifier identityVerifier,
+        UpdateTenantBillingApplicabilityHandler handler,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        var parsedTenantId = await TryParseTenantRouteIdAsync(tenantId, httpContext);
+        if (parsedTenantId is null)
+        {
+            return;
+        }
+
+        var (versionValid, expectedStamp) = await TryParseExpectedTenantVersionAsync(httpContext);
+        if (!versionValid)
+        {
+            return;
+        }
+
+        var (authorized, actorSubjectId) = await TryAuthorizeMutationAsync(httpContext, identityVerifier, cancellationToken);
+        if (!authorized)
+        {
+            return;
+        }
+
+        var (parseSuccess, requestModel, parseErrors) = await TryReadJsonRequestAsync<UpdateTenantBillingApplicabilityHttpRequest>(
+            httpContext.Request,
+            "The request body must be a valid JSON object matching UpdateTenantBillingApplicabilityRequest.",
+            cancellationToken);
+        if (!parseSuccess || requestModel is null)
+        {
+            await AdminProblemDetailsWriter.WriteValidationAsync(
+                httpContext,
+                "https://vital.internal/problems/invalid-request-body",
+                "Invalid request body",
+                "The request body must be a valid JSON object matching UpdateTenantBillingApplicabilityRequest.",
+                "INVALID_REQUEST_BODY",
+                parseErrors);
+            return;
+        }
+
+        var logger = loggerFactory.CreateLogger("TenantAdminEndpoints");
+        var traceId = AdminProblemDetailsWriter.ResolveTraceId(httpContext);
+
+        UpdateTenantBillingApplicabilityResult result;
+        try
+        {
+            result = await handler.HandleAsync(
+                new UpdateTenantBillingApplicabilityCommand(parsedTenantId.Value, requestModel.UsesBilling, expectedStamp),
+                cancellationToken);
+        }
+        catch (Exception ex) when (DatabaseExceptionClassifier.IsPostgreSqlUnavailable(ex))
+        {
+            logger.LogWarning(
+                "PostgreSQL unavailable during administrative operation={OperationType} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                "UpdateTenantBillingApplicability",
+                actorSubjectId,
+                parsedTenantId.Value,
+                traceId);
+            await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
+            return;
+        }
+
+        switch (result.Status)
+        {
+            case UpdateTenantBillingApplicabilityStatus.Updated or UpdateTenantBillingApplicabilityStatus.NoChange when result.Tenant is not null:
+                logger.LogInformation(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} UsesBilling={UsesBilling} TraceId={TraceId} TimestampUtc={TimestampUtc}.",
+                    "UpdateTenantBillingApplicability",
+                    result.Status.ToString(),
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    result.Tenant.UsesBilling,
+                    traceId,
+                    result.Tenant.UpdatedAtUtc);
+                await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
+                return;
+
+            case UpdateTenantBillingApplicabilityStatus.ValidationFailed when result.ValidationErrors is not null:
+                await WriteValidationErrorsAsync(
+                    httpContext,
+                    "https://vital.internal/problems/validation-error",
+                    "Validation failed",
+                    "One or more validation errors occurred while updating tenant billing applicability.",
+                    "VALIDATION_ERROR",
+                    result.ValidationErrors);
+                return;
+
+            case UpdateTenantBillingApplicabilityStatus.NotFound:
+                await AdminProblemDetailsWriter.WriteNotFoundAsync(httpContext);
+                return;
+
+            case UpdateTenantBillingApplicabilityStatus.ConcurrencyConflict:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "UpdateTenantBillingApplicability",
                     "ConcurrencyConflict",
                     actorSubjectId,
                     parsedTenantId.Value,

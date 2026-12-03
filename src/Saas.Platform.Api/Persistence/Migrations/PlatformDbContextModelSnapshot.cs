@@ -118,6 +118,10 @@ namespace Saas.Platform.Api.Persistence.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("updated_at_utc");
 
+                    b.Property<bool?>("UsesBilling")
+                        .HasColumnType("boolean")
+                        .HasColumnName("uses_billing");
+
                     b.Property<DateOnly?>("ValidFrom")
                         .HasColumnType("date")
                         .HasColumnName("valid_from");
@@ -150,15 +154,6 @@ namespace Saas.Platform.Api.Persistence.Migrations
 
                             t.HasCheckConstraint("ck_tenants_public_id_length", "char_length(btrim(public_id)) >= 3");
                         });
-                });
-
-            modelBuilder.Entity("Saas.Platform.Api.Domain.Tenant", b =>
-                {
-                    b.HasOne("Saas.Platform.Api.Domain.Plan", null)
-                        .WithMany()
-                        .HasForeignKey("PlanId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .HasConstraintName("fk_tenants_plans_plan_id");
                 });
 
             modelBuilder.Entity("Saas.Platform.Api.Domain.TenantProvisioningOperation", b =>
