@@ -21,6 +21,10 @@ public sealed record UpdateTenantQuotaHttpRequest(
     int? MaxActiveAccounts);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record UpdateTenantBillingApplicabilityHttpRequest(
+    bool? UsesBilling);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record CreatePlanHttpRequest(
     string? Code,
     string? Name,
@@ -91,7 +95,8 @@ public sealed record TenantDetailsHttpResponse(
     int? MaxActiveAccounts,
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset UpdatedAtUtc,
-    TenantProvisioningSummaryHttpResponse? InitialProvisioning);
+    TenantProvisioningSummaryHttpResponse? InitialProvisioning,
+    bool? UsesBilling = null);
 
 public sealed record TenantListItemHttpResponse(
     Guid Id,
@@ -103,7 +108,8 @@ public sealed record TenantListItemHttpResponse(
     string? ProvisioningStatus,
     bool ManualInterventionRequired,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    bool? UsesBilling = null);
 
 public sealed record TenantListHttpResponse(
     IReadOnlyList<TenantListItemHttpResponse> Items,
@@ -223,7 +229,8 @@ internal static class TenantAdminHttpMapper
                         details.InitialProvisioning.InfrastructureStage.ToCode(),
                         details.InitialProvisioning.ServiceDatabasesStage.ToCode(),
                         details.InitialProvisioning.ClinicalStage.ToCode(),
-                        details.InitialProvisioning.IdentityStage.ToCode())));
+                        details.InitialProvisioning.IdentityStage.ToCode())),
+            details.UsesBilling);
 
     public static TenantListHttpResponse ToListResponse(ListTenantsResult result) =>
         new(
@@ -238,7 +245,8 @@ internal static class TenantAdminHttpMapper
                     item.ProvisioningStatus?.ToCode(),
                     item.ManualInterventionRequired,
                     item.CreatedAtUtc,
-                    item.UpdatedAtUtc))
+                    item.UpdatedAtUtc,
+                    item.UsesBilling))
                 .ToArray(),
             result.Page,
             result.PageSize,

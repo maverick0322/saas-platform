@@ -59,4 +59,5 @@ message GetTenantAccessStateResponse {
   bool may_authenticate = 5;
   int32 max_active_accounts = 6;
   string evaluated_at_gmt6 = 7;
+  optional bool uses_billing = 8;
 }

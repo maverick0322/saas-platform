@@ -67,7 +67,8 @@ public sealed class ListTenantsHandler(
                     ProvisioningStatus = operation != null ? operation.Status : (ProvisioningOperationStatus?)null,
                     ManualInterventionRequired = operation != null && operation.ManualInterventionRequired,
                     joined.tenant.CreatedAtUtc,
-                    joined.tenant.UpdatedAtUtc
+                    joined.tenant.UpdatedAtUtc,
+                    joined.tenant.UsesBilling
                 })
             .OrderByDescending(row => row.CreatedAtUtc)
             .ThenByDescending(row => row.Id)
@@ -91,7 +92,8 @@ public sealed class ListTenantsHandler(
                 row.ProvisioningStatus,
                 row.ManualInterventionRequired,
                 row.CreatedAtUtc,
-                row.UpdatedAtUtc))
+                row.UpdatedAtUtc,
+                row.UsesBilling))
             .ToList();
 
         return new ListTenantsResult(items, query.Page, query.PageSize, totalCount, totalPages);

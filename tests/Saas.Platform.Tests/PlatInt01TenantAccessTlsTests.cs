@@ -188,7 +188,7 @@ public sealed class PlatInt01TenantAccessTlsTests(PostgreSqlFixture fixture) : I
         {
             ["InternalGrpc:ServerCertificatePath"] = validPki.ServerCertificatePath,
             ["InternalGrpc:ServerPrivateKeyPath"] = validPki.ServerPrivateKeyPath,
-            ["InternalGrpc:Consumers:Billing:ServiceKey"] = validIdentityKey
+            ["InternalGrpc:Consumers:UnknownService:ServiceKey"] = validIdentityKey
         });
         AssertStartupFails(new()
         {

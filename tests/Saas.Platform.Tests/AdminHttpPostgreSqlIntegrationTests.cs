@@ -34,7 +34,7 @@ public sealed partial class AdminHttpPostgreSqlIntegrationTests(PostgreSqlFixtur
     private static readonly HashSet<string> AllowedTenantDetailsKeys =
     [
         "id", "publicId", "name", "contactEmail", "operationalState", "mayAuthenticate",
-        "maxActiveAccounts", "createdAtUtc", "updatedAtUtc", "initialProvisioning"
+        "maxActiveAccounts", "createdAtUtc", "updatedAtUtc", "initialProvisioning", "usesBilling"
     ];
 
     private static readonly HashSet<string> AllowedProvisioningKeys =
@@ -57,7 +57,7 @@ public sealed partial class AdminHttpPostgreSqlIntegrationTests(PostgreSqlFixtur
     private static readonly HashSet<string> AllowedListItemKeys =
     [
         "id", "publicId", "name", "operationalState", "mayAuthenticate", "maxActiveAccounts",
-        "provisioningStatus", "manualInterventionRequired", "createdAtUtc", "updatedAtUtc"
+        "provisioningStatus", "manualInterventionRequired", "createdAtUtc", "updatedAtUtc", "usesBilling"
     ];
 
     private static readonly string[] ForbiddenInternalFields =

@@ -81,6 +81,9 @@ internal sealed class TenantConfiguration : IEntityTypeConfiguration<Tenant>
             .ValueGeneratedNever()
             .IsRequired();
 
+        builder.Property(tenant => tenant.UsesBilling)
+            .HasColumnName("uses_billing");
+
         builder.Property(tenant => tenant.CreatedAtUtc)
             .HasColumnName("created_at_utc")
             .IsRequired();

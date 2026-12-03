@@ -20,6 +20,7 @@ using Saas.Platform.Api.Features.Tenants.ReactivateTenant;
 using Saas.Platform.Api.Features.Tenants.RegisterTenant;
 using Saas.Platform.Api.Features.Tenants.SuspendTenant;
 using Saas.Platform.Api.Features.Tenants.UpdateTenantAdminData;
+using Saas.Platform.Api.Features.Tenants.UpdateTenantBillingApplicability;
 using Saas.Platform.Api.Features.Tenants.UpdateTenantQuota;
 using Saas.Platform.Api.Features.Tenants.UpsertTenantSubscription;
 using Saas.Platform.Api.Persistence;
@@ -115,6 +116,7 @@ public static class PlatformHostFactory
         builder.Services.AddScoped<ListTenantsHandler>();
         builder.Services.AddScoped<UpdateTenantAdminDataHandler>();
         builder.Services.AddScoped<UpdateTenantQuotaHandler>();
+        builder.Services.AddScoped<UpdateTenantBillingApplicabilityHandler>();
         builder.Services.AddScoped<SuspendTenantHandler>();
         builder.Services.AddScoped<ReactivateTenantHandler>();
         builder.Services.AddScoped<CreatePlanHandler>();
