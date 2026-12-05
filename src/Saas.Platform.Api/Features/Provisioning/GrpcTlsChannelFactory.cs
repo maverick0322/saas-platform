@@ -16,12 +16,18 @@ internal static class GrpcTlsChannelFactory
     public static GrpcChannel CreateChannel(
         string grpcAddress,
         string? serverCaCertificatePath,
-        ILogger logger)
+        ILogger logger,
+        bool requireSan = false)
     {
         if (!Uri.TryCreate(grpcAddress, UriKind.Absolute, out var address)
             || !string.Equals(address.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException("gRPC address must be a valid https:// URI (plaintext transport is prohibited).");
+        }
+
+        if (requireSan && string.IsNullOrWhiteSpace(serverCaCertificatePath))
+        {
+            throw new InvalidOperationException("A configured server CA is required for this gRPC connection.");
         }
 
         var handler = new SocketsHttpHandler
@@ -38,7 +44,7 @@ internal static class GrpcTlsChannelFactory
             handler.SslOptions = new SslClientAuthenticationOptions
             {
                 RemoteCertificateValidationCallback = (_, certificate, chain, errors) =>
-                    ValidateServerCertificate(certificate, chain, errors, customRoots, expectedHost)
+                    ValidateServerCertificate(certificate, chain, errors, customRoots, expectedHost, requireSan)
             };
         }
 
@@ -95,7 +101,8 @@ internal static class GrpcTlsChannelFactory
         X509Chain? chain,
         SslPolicyErrors policyErrors,
         X509Certificate2Collection customRoots,
-        string expectedHost)
+        string expectedHost,
+        bool requireSan = false)
     {
         if (certificate is null || string.IsNullOrWhiteSpace(expectedHost))
         {
@@ -117,7 +124,7 @@ internal static class GrpcTlsChannelFactory
                 cert2 = ownedCert;
             }
 
-            if (!cert2.MatchesHostname(expectedHost, allowWildcards: true, allowCommonName: true))
+            if (!cert2.MatchesHostname(expectedHost, allowWildcards: true, allowCommonName: !requireSan))
             {
                 return false;
             }

@@ -79,7 +79,9 @@ public sealed class ProvisioningOperationProcessor(
         foreach (var stage in ProvisioningStageExtensions.OrderedStages)
         {
             var stageState = current.GetStageState(stage);
-            if (stageState == ProvisioningStageState.Confirmed)
+            var requiresReconciliation = stage == ProvisioningStage.ServiceDatabases &&
+                stageExecutor.RequiresCurrentServiceDatabaseEvidence && !current.HasCurrentServiceDatabaseEvidence;
+            if (stageState == ProvisioningStageState.Confirmed && !requiresReconciliation)
             {
                 continue;
             }
@@ -108,7 +110,8 @@ public sealed class ProvisioningOperationProcessor(
                 InitialAdminFullName: current.InitialAdminFullName,
                 InitialAdminEmail: current.InitialAdminEmail,
                 Stage: stage,
-                RequiresVerification: stageState == ProvisioningStageState.VerificationRequired,
+                RequiresVerification: stageState == ProvisioningStageState.VerificationRequired ||
+                    (stageState == ProvisioningStageState.Confirmed && requiresReconciliation),
                 AttemptCount: current.AttemptCount,
                 InfrastructureResourceRef: current.InfrastructureResourceRef,
                 ClinicalMigrationVersion: current.ClinicalMigrationVersion,
@@ -164,12 +167,13 @@ public sealed class ProvisioningOperationProcessor(
             {
                 case ProvisioningStageOutcomeKind.StageVerified:
                 {
-                    if (stageExecutor.SupportsRealProvisioning
-                        && !HasValidRealTechnicalReference(stage, stageResult.TechnicalReference))
+                    if (stageExecutor.SupportsRealProvisioning &&
+                        (!HasValidRealTechnicalReference(stage, stageResult.TechnicalReference) ||
+                         (requiresReconciliation && stageResult.TechnicalReference != ServiceDatabasePreparationEvidence.CurrentRevision)))
                     {
                         return await ReleaseRetryableFailureAsync(
                             current,
-                            markStageVerificationRequired: stage,
+                            markStageVerificationRequired: stageState == ProvisioningStageState.Confirmed ? null : stage,
                             errorCode: "INVALID_TECHNICAL_REFERENCE",
                             errorSummary: $"Confirmed stage '{stage.ToCode()}' did not provide a valid technical reference.",
                             utcNow: afterStageUtc,
@@ -198,7 +202,7 @@ public sealed class ProvisioningOperationProcessor(
                 case ProvisioningStageOutcomeKind.SimulatedOnly:
                     return await ReleaseRetryableFailureAsync(
                         current,
-                        markStageVerificationRequired: stage,
+                        markStageVerificationRequired: stageState == ProvisioningStageState.Confirmed ? null : stage,
                         errorCode: stageResult.ErrorCode ?? "SIMULATED_EVIDENCE_REJECTED",
                         errorSummary: stageResult.ErrorSummary
                             ?? $"Simulated response for stage '{stage.ToCode()}' cannot be recorded as confirmed evidence.",
@@ -237,7 +241,7 @@ public sealed class ProvisioningOperationProcessor(
                 case ProvisioningStageOutcomeKind.UncertainTimeout:
                     return await ReleaseRetryableFailureAsync(
                         current,
-                        markStageVerificationRequired: stage,
+                        markStageVerificationRequired: stageState == ProvisioningStageState.Confirmed ? null : stage,
                         errorCode: stageResult.ErrorCode ?? "STAGE_TIMEOUT_UNCERTAIN",
                         errorSummary: stageResult.ErrorSummary
                             ?? $"External timeout during stage '{stage.ToCode()}'; verification required before proceeding.",
@@ -358,7 +362,8 @@ public sealed class ProvisioningOperationProcessor(
             timeProvider,
             realProvisioningAdaptersUsed: true,
             realActivationEnabled: true,
-            cancellationToken);
+            cancellationToken,
+            requireCurrentServiceDatabaseEvidence: stageExecutor.RequiresCurrentServiceDatabaseEvidence);
 
         return activationResult.Status switch
         {

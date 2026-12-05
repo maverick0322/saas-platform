@@ -297,6 +297,21 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
         Assert.False(activeItemInList.GetProperty("mayAuthenticate").GetBoolean());
 
         // 3. SUSPENDIDA -> ACTIVA via POST /reactivate
+        using var blocked = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/reactivate", jwt, ct, expectedVersion: suspendedVersion);
+        Assert.Equal(HttpStatusCode.Conflict, blocked.StatusCode);
+        await AssertProvisioningHistoryUntouchedAsync(dbConn, active, ct);
+
+        await using (var evidenceConnection = new NpgsqlConnection(dbConn))
+        {
+            await evidenceConnection.OpenAsync(ct);
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO platform.service_database_preparation_evidence (operation_id, revision, confirmed_at_utc)
+                VALUES (@operation, 'six-services-v1', now())
+                """, evidenceConnection);
+            insert.Parameters.AddWithValue("operation", active.OperationId);
+            await insert.ExecuteNonQueryAsync(ct);
+        }
+
         using var reactivateResp = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/reactivate", jwt, ct, expectedVersion: suspendedVersion);
         Assert.Equal(HttpStatusCode.OK, reactivateResp.StatusCode);
         var reactivatedVersion = GetTenantVersionHeader(reactivateResp);
@@ -785,7 +800,8 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
 
     private static async Task<HttpResponseMessage> SendEmptyPostAsync(HttpClient client, string path, string jwt, CancellationToken ct, string? expectedVersion = null)
     {
-        using var req = CreateHttpRequest(HttpMethod.Post, path, null, jwt, expectedVersion);
+        using var req = CreateHttpRequest(HttpMethod.Post, path,
+            path.EndsWith("/suspend", StringComparison.Ordinal) ? """{"reason":"Administrative test"}""" : null, jwt, expectedVersion);
         return await client.SendAsync(req, ct);
     }
 

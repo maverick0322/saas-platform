@@ -263,6 +263,17 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
         var v2 = GetTenantVersionHeader(suspendResp);
         await AssertAllAccessViewsAgreeAsync(host, active.TenantId, jwt, expectedMayAuthenticate: false, expectedValidity: "VALID", ct, expectedState: "SUSPENDIDA");
 
+        await using (var evidenceConnection = new NpgsqlConnection(dbConn))
+        {
+            await evidenceConnection.OpenAsync(ct);
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO platform.service_database_preparation_evidence (operation_id, revision, confirmed_at_utc)
+                VALUES (@operation, 'six-services-v1', now())
+                """, evidenceConnection);
+            insert.Parameters.AddWithValue("operation", active.OperationId);
+            await insert.ExecuteNonQueryAsync(ct);
+        }
+
         // Avanzar a fecha vencida y renovar vigencia sobre clínica SUSPENDIDA -> NO la reactiva automáticamente
         clock.Set(new DateTimeOffset(2027, 1, 2, 12, 0, 0, TimeSpan.Zero));
         using var reactivateExpired = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{active.TenantId:D}/reactivate", jwt, ct, expectedVersion: v2);
@@ -807,7 +818,8 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
 
     private static async Task<HttpResponseMessage> SendEmptyPostAsync(HttpClient client, string path, string jwt, CancellationToken ct, string? expectedVersion = null)
     {
-        using var req = CreateHttpRequest(HttpMethod.Post, path, null, jwt, expectedVersion);
+        using var req = CreateHttpRequest(HttpMethod.Post, path,
+            path.EndsWith("/suspend", StringComparison.Ordinal) ? """{"reason":"Administrative test"}""" : null, jwt, expectedVersion);
         return await client.SendAsync(req, ct);
     }
 

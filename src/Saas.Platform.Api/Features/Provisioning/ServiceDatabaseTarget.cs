@@ -39,6 +39,17 @@ internal sealed record ServiceDatabaseTarget(
         Clinical
     ];
 
+    public static readonly IReadOnlyList<ServiceDatabaseTarget> AdditionalTargets =
+    [
+        new("agenda", "agenda", "agenda_owner"),
+        new("billing", "billing", "billing_owner"),
+        new("documents", "documents", "documents_owner"),
+        new("prescription", "prescription", "prescription_owner")
+    ];
+
+    public static IReadOnlyList<ServiceDatabaseTarget> ResolveTargets(CloudNativePgServiceDatabasesOptions options) =>
+        options.PreparationProviders.Count == 0 ? MandatoryTargets : [.. MandatoryTargets, .. AdditionalTargets];
+
     public string BuildRoleResourceName(Guid tenantId)
         => $"role-{tenantId:N}-{ServiceKey}";
 
@@ -58,7 +69,7 @@ internal sealed record ServiceDatabaseTarget(
         {
             "identity" => options.IdentityDistributionSecret,
             "clinical" => options.ClinicalDistributionSecret,
-            _ => throw new ArgumentOutOfRangeException(nameof(target), target.ServiceKey, "Unsupported service target.")
+            _ => options.PreparationProviders[target.ServiceKey].DistributionSecret
         };
 
     public static IReadOnlyDictionary<string, string> BuildResourceLabels(

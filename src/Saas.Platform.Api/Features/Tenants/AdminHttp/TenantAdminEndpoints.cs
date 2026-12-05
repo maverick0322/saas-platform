@@ -621,6 +621,21 @@ internal static class TenantAdminEndpoints
         var logger = loggerFactory.CreateLogger("TenantAdminEndpoints");
         var traceId = AdminProblemDetailsWriter.ResolveTraceId(httpContext);
 
+        var (parsed, body, errors) = await TryReadJsonRequestAsync<SuspendTenantHttpRequest>(
+            httpContext.Request, "Provide a suspension reason in a JSON object.", cancellationToken);
+        var reason = body?.Reason?.Trim();
+        if (!parsed || string.IsNullOrEmpty(reason) || reason.Length > 500)
+        {
+            await AdminProblemDetailsWriter.WriteValidationAsync(
+                httpContext,
+                "https://vital.internal/problems/invalid-suspension-reason",
+                "Invalid suspension reason",
+                "The suspension reason must contain between 1 and 500 characters.",
+                "INVALID_SUSPENSION_REASON",
+                errors);
+            return;
+        }
+
         SuspendTenantResult result;
         try
         {
@@ -643,15 +658,13 @@ internal static class TenantAdminEndpoints
         switch (result.Status)
         {
             case SuspendTenantStatus.Suspended or SuspendTenantStatus.AlreadySuspended when result.Tenant is not null:
-                logger.LogInformation(
-                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} OperationalState={OperationalState} TraceId={TraceId} TimestampUtc={TimestampUtc}.",
-                    "SuspendTenant",
-                    result.Status.ToString(),
-                    actorSubjectId,
-                    parsedTenantId.Value,
-                    result.Tenant.OperationalStateCode,
-                    traceId,
-                    result.Tenant.UpdatedAtUtc);
+                if (result.Status == SuspendTenantStatus.Suspended)
+                {
+                    logger.LogInformation(
+                        "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} OperationalState={OperationalState} TraceId={TraceId} TimestampUtc={TimestampUtc} SuspensionReason={SuspensionReason}.",
+                        "SuspendTenant", result.Status.ToString(), actorSubjectId, parsedTenantId.Value,
+                        result.Tenant.OperationalStateCode, traceId, result.Tenant.UpdatedAtUtc, reason);
+                }
                 await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
                 return;
 

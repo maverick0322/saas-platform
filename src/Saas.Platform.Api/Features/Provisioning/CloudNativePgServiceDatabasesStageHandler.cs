@@ -14,7 +14,8 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
     IServiceDatabaseSqlVerifier sqlVerifier,
     CloudNativePgOptions options,
     TimeProvider timeProvider,
-    ILogger<CloudNativePgServiceDatabasesStageHandler> logger)
+    ILogger<CloudNativePgServiceDatabasesStageHandler> logger,
+    IAdditionalTenantPreparation? additionalPreparation = null)
 {
     public async Task<ProvisioningStageResult> ExecuteAsync(
         ProvisioningStageContext context,
@@ -34,6 +35,8 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
                 ErrorCode: "CNPG_CLUSTER_IDENTITY_MISMATCH",
                 ErrorSummary: "Confirmed InfrastructureInstance technical reference is missing or invalid.");
         }
+
+        var targets = ServiceDatabaseTarget.ResolveTargets(options.ServiceDatabases);
 
         var expectedClusterName = CloudNativePgClusterSpec.BuildClusterName(context.TenantId);
         if (!string.Equals(refNamespace, options.Namespace, StringComparison.Ordinal)
@@ -88,10 +91,7 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
 
         if (clusterEval.Kind == CloudNativePgClusterEvaluationKind.TerminalConflict)
         {
-            return new ProvisioningStageResult(
-                ProvisioningStageOutcomeKind.TerminalFailure,
-                ErrorCode: clusterEval.ErrorCode ?? "CNPG_CLUSTER_IDENTITY_MISMATCH",
-                ErrorSummary: clusterEval.ErrorSummary ?? "Tenant CloudNativePG cluster failed integrity verification.");
+            return CloudNativePgClusterEvaluator.MapConflict(clusterEval);
         }
 
         if (clusterEval.Kind == CloudNativePgClusterEvaluationKind.Reconciling)
@@ -117,7 +117,7 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
 
         // Paso 2: Reconciliar roles propietarios (inicialmente NOLOGIN, sin privilegios administrativos).
         var rolesByService = new Dictionary<string, CloudNativePgDatabaseRoleSnapshot>(StringComparer.Ordinal);
-        foreach (var target in ServiceDatabaseTarget.MandatoryTargets)
+        foreach (var target in targets)
         {
             var (roleSnapshot, failure) = await EnsureRoleReconciledAsync(
                 context,
@@ -135,7 +135,7 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
         }
 
         // Paso 3: Reconciliar bases privadas y sus propietarios independientes.
-        foreach (var target in ServiceDatabaseTarget.MandatoryTargets)
+        foreach (var target in targets)
         {
             var dbFailure = await EnsureDatabaseReconciledAsync(context, target, refClusterName, cancellationToken);
             if (dbFailure is not null)
@@ -146,7 +146,7 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
 
         // Paso 4: Generar o reutilizar Secrets de autenticación CNPG por tenant y servicio (sin persistir ni loguear).
         var passwordsByService = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var target in ServiceDatabaseTarget.MandatoryTargets)
+        foreach (var target in targets)
         {
             var (password, secretFailure) = await EnsureAuthSecretAsync(
                 context,
@@ -161,15 +161,12 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
             passwordsByService[target.ServiceKey] = password!;
         }
 
-        if (string.Equals(
-                passwordsByService[ServiceDatabaseTarget.Identity.ServiceKey],
-                passwordsByService[ServiceDatabaseTarget.Clinical.ServiceKey],
-                StringComparison.Ordinal))
+        if (passwordsByService.Values.Distinct(StringComparer.Ordinal).Count() != targets.Count)
         {
             return new ProvisioningStageResult(
                 ProvisioningStageOutcomeKind.TerminalFailure,
                 ErrorCode: "CNPG_AUTH_SECRET_CONFLICT",
-                ErrorSummary: "Identity and Clinical authentication Secrets must use independent credentials.");
+                ErrorSummary: "Service database authentication Secrets must use independent credentials.");
         }
 
         // Paso 5a: Comprobar en vivo las restricciones de pg_hba antes de habilitar LOGIN.
@@ -184,7 +181,7 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
         }
 
         // Paso 5b: Habilitar LOGIN + passwordSecret tras acreditar pg_hba y esperar reconciliación.
-        foreach (var target in ServiceDatabaseTarget.MandatoryTargets)
+        foreach (var target in targets)
         {
             var currentRole = rolesByService[target.ServiceKey];
             var authSecretName = target.BuildAuthSecretName(context.TenantId);
@@ -206,30 +203,15 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
         }
 
         // Pasos 6 y 7: Conectar por TLS como cada propietario, revocar CONNECT de PUBLIC y validar ACL/privilegios.
-        var revokeIdentity = await sqlVerifier.RevokePublicConnectAndVerifyOwnerSessionAsync(
-            context.TenantId,
-            writeHost,
-            port,
-            ServiceDatabaseTarget.Identity,
-            ServiceDatabaseTarget.Clinical,
-            passwordsByService[ServiceDatabaseTarget.Identity.ServiceKey],
-            cancellationToken);
-        if (revokeIdentity.Outcome != ServiceDatabaseSqlVerificationOutcome.Passed)
+        foreach (var target in targets)
         {
-            return MapSqlFailure(revokeIdentity);
-        }
-
-        var revokeClinical = await sqlVerifier.RevokePublicConnectAndVerifyOwnerSessionAsync(
-            context.TenantId,
-            writeHost,
-            port,
-            ServiceDatabaseTarget.Clinical,
-            ServiceDatabaseTarget.Identity,
-            passwordsByService[ServiceDatabaseTarget.Clinical.ServiceKey],
-            cancellationToken);
-        if (revokeClinical.Outcome != ServiceDatabaseSqlVerificationOutcome.Passed)
-        {
-            return MapSqlFailure(revokeClinical);
+            var other = target == ServiceDatabaseTarget.Identity ? ServiceDatabaseTarget.Clinical : ServiceDatabaseTarget.Identity;
+            var revoke = await sqlVerifier.RevokePublicConnectAndVerifyOwnerSessionAsync(
+                context.TenantId, writeHost, port, target, other, passwordsByService[target.ServiceKey], cancellationToken);
+            if (revoke.Outcome != ServiceDatabaseSqlVerificationOutcome.Passed)
+            {
+                return MapSqlFailure(revoke);
+            }
         }
 
         // Paso 8: Verificar matriz negativa de conectividad post-LOGIN (sin TLS, cruzado, postgres/template1).
@@ -257,7 +239,7 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
         }
 
         // Paso 9: Distribuir conexiones hacia Secrets consolidados de consumidores solo tras superar todas las verificaciones.
-        foreach (var target in ServiceDatabaseTarget.MandatoryTargets)
+        foreach (var target in targets)
         {
             var distributeFailure = await DistributeServiceConnectionAsync(
                 context,
@@ -273,12 +255,30 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
             }
         }
 
+        if (options.ServiceDatabases.PreparationProviders.Count > 0)
+        {
+            if (additionalPreparation is null)
+            {
+                throw new InvalidOperationException("Tenant preparation client is required for the configured service targets.");
+            }
+
+            var preparationFailure = await additionalPreparation.PrepareAsync(context, cancellationToken);
+            if (preparationFailure is not null)
+            {
+                return preparationFailure;
+            }
+        }
+
         logger.LogInformation(
             "Confirmed ServiceDatabases preparation for tenant {TenantId} operation {OperationId}.",
             context.TenantId,
             context.OperationId);
 
-        return new ProvisioningStageResult(ProvisioningStageOutcomeKind.StageVerified);
+        return new ProvisioningStageResult(
+            ProvisioningStageOutcomeKind.StageVerified,
+            TechnicalReference: options.ServiceDatabases.PreparationProviders.Count > 0
+                ? ServiceDatabasePreparationEvidence.CurrentRevision
+                : null);
     }
 
     private async Task<(CloudNativePgDatabaseRoleSnapshot? Role, ProvisioningStageResult? Failure)> EnsureRoleReconciledAsync(
@@ -737,12 +737,16 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
     {
         var targetSecret = ServiceDatabaseTarget.ResolveDistributionSecret(target, options.ServiceDatabases);
         var entryKey = ServiceDatabaseTarget.BuildDistributionEntryKey(context.TenantId);
-        var expectedConnectionString = ServiceDatabaseTarget.BuildServiceConnectionString(
+        var previousVerifyFullFormat = ServiceDatabaseTarget.BuildServiceConnectionString(
             writeHost,
             port,
             target,
             password,
             rootCertificatePath);
+        // Consumers resolve the CA from their own trust mount and can reject DSNs that specify one.
+        var distributedConnection = new Npgsql.NpgsqlConnectionStringBuilder(previousVerifyFullFormat);
+        distributedConnection.Remove("Root Certificate");
+        var expectedConnectionString = distributedConnection.ConnectionString;
 
         for (var attempt = 0; attempt < options.ServiceDatabases.SecretDistributionMaxConcurrencyRetries; attempt++)
         {
@@ -776,9 +780,10 @@ internal sealed class CloudNativePgServiceDatabasesStageHandler(
                     return null;
                 }
 
-                if (!ServiceDatabaseTarget.CanUpgradeDistributedConnectionFromRequireToVerifyFull(
+                if (!ServiceDatabaseTarget.AreConnectionStringsEquivalent(existingEntry, previousVerifyFullFormat) &&
+                    !ServiceDatabaseTarget.CanUpgradeDistributedConnectionFromRequireToVerifyFull(
                         existingEntry,
-                        expectedConnectionString))
+                        previousVerifyFullFormat))
                 {
                     return new ProvisioningStageResult(
                         ProvisioningStageOutcomeKind.TerminalFailure,
