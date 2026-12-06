@@ -44,6 +44,8 @@ public sealed class PlatInt01TenantAccessTlsTests(PostgreSqlFixture fixture) : I
 
         var identityKey = InternalGrpcTestPkiBundle.GenerateCredential();
         var clinicalKey = InternalGrpcTestPkiBundle.GenerateCredential();
+        var extraKeys = new[] { "Agenda", "Documents", "Prescription" }
+            .ToDictionary(consumer => consumer, _ => InternalGrpcTestPkiBundle.GenerateCredential());
         using var pki = InternalGrpcTestPkiBundle.Create(includeLoopbackIpSan: false);
         var (httpPort, grpcPort) = AllocateTwoDistinctPorts();
 
@@ -55,7 +57,7 @@ public sealed class PlatInt01TenantAccessTlsTests(PostgreSqlFixture fixture) : I
             pki.ServerPrivateKeyPath,
             identityKey,
             clinicalKey,
-            clock);
+            clock, extraKeys);
         await app.StartAsync(ct);
 
         try
@@ -72,6 +74,11 @@ public sealed class PlatInt01TenantAccessTlsTests(PostgreSqlFixture fixture) : I
             Assert.Equal(25, byUuidIdentity.MaxActiveAccounts);
             Assert.Equal(byUuidIdentity, byUuidClinical);
             Assert.Equal(byUuidIdentity, bySlugClinical);
+            foreach (var key in extraKeys.Values)
+            {
+                var response = await CallAsync(invoker, new GetTenantAccessStateRequest { TenantId = tenant.Id.ToString("D") }, key, ct);
+                Assert.Equal(byUuidIdentity, response);
+            }
 
             using var httpClient = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{httpPort}") };
             Assert.Equal(HttpStatusCode.OK, (await httpClient.GetAsync("/health/live", ct)).StatusCode);
@@ -307,7 +314,8 @@ public sealed class PlatInt01TenantAccessTlsTests(PostgreSqlFixture fixture) : I
         string keyPath,
         string identityKey,
         string? clinicalKey,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider,
+        IReadOnlyDictionary<string, string>? extraKeys = null)
     {
         var args = new List<string>
         {
@@ -319,6 +327,11 @@ public sealed class PlatInt01TenantAccessTlsTests(PostgreSqlFixture fixture) : I
             $"--InternalGrpc:ServerPrivateKeyPath={keyPath}",
             $"--InternalGrpc:Consumers:Identity:ServiceKey={identityKey}"
         };
+        if (extraKeys is not null)
+        {
+            args.AddRange(extraKeys.Select(entry => $"--InternalGrpc:Consumers:{entry.Key}:ServiceKey={entry.Value}"));
+        }
+
         if (clinicalKey is not null)
         {
             args.Add($"--InternalGrpc:Consumers:Clinical:ServiceKey={clinicalKey}");

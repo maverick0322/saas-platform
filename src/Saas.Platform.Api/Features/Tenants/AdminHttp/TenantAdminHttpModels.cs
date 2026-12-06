@@ -21,6 +21,9 @@ public sealed record UpdateTenantQuotaHttpRequest(
     int? MaxActiveAccounts);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record SuspendTenantHttpRequest(string? Reason);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UpdateTenantBillingApplicabilityHttpRequest(
     bool? UsesBilling);
 

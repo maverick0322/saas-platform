@@ -53,6 +53,19 @@ internal static class CloudNativePgClusterSpec
         out string uid) =>
         InfrastructureResourceReference.TryParse(technicalReference, out @namespace, out clusterName, out uid);
 
+    public static IReadOnlyList<string> ResolveServicePgHbaRules(CloudNativePgServiceDatabasesOptions options)
+    {
+        if (options.PreparationProviders.Count == 0)
+        {
+            return RequiredServicePgHbaRules;
+        }
+
+        var targets = ServiceDatabaseTarget.ResolveTargets(options);
+        var roles = string.Join(',', targets.Select(target => target.RoleName));
+        return [.. targets.Select(target => $"hostssl {target.DatabaseName} {target.RoleName} all scram-sha-256"),
+            $"host all {roles} all reject"];
+    }
+
     public static IReadOnlyDictionary<string, object?> BuildClusterManifest(
         ProvisioningStageContext context,
         CloudNativePgOptions options)
@@ -93,7 +106,7 @@ internal static class CloudNativePgClusterSpec
         {
             spec["postgresql"] = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
-                ["pg_hba"] = RequiredServicePgHbaRules
+                ["pg_hba"] = ResolveServicePgHbaRules(options.ServiceDatabases)
             };
         }
 

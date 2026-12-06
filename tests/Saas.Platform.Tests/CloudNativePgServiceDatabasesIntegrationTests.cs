@@ -14,11 +14,28 @@ namespace Saas.Platform.Tests;
 public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixture fixture)
     : IClassFixture<PostgreSqlFixture>
 {
-    [Fact]
-    public async Task NpgsqlSqlVerifier_RealPostgres17Tls_EnforcesPgHbaRevokesAclAndDistinguishesErrors()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task NpgsqlSqlVerifier_RealPostgres17Tls_EnforcesPgHbaRevokesAclAndDistinguishesErrors(int fixtureTenant)
     {
         var ct = TestContext.Current.CancellationToken;
-        const string startupScript = """
+        var options = CreateEnabledOptions();
+        if (fixtureTenant != 0)
+        {
+            foreach (var target in ServiceDatabaseTarget.AdditionalTargets)
+            {
+                options.ServiceDatabases.PreparationProviders.Add(target.ServiceKey, new());
+            }
+        }
+
+        var targets = ServiceDatabaseTarget.ResolveTargets(options.ServiceDatabases);
+        var hbaRules = string.Join('\n', CloudNativePgClusterSpec.ResolveServicePgHbaRules(options.ServiceDatabases));
+        var roleAndDatabaseSql = string.Join('\n', targets.Select(target =>
+            $"CREATE ROLE {target.RoleName} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;\n" +
+            $"CREATE DATABASE {target.DatabaseName} OWNER {target.RoleName};"));
+        var startupScript = $$"""
             set -euo pipefail
             apk add --no-cache openssl >/dev/null 2>&1
             mkdir -p /tmp/pgssl /tmp/pgdata
@@ -48,27 +65,25 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
 
             cat > /tmp/pgdata/pg_hba.conf <<EOF
             local all all trust
-            hostssl identity identity_owner all scram-sha-256
-            hostssl clinical clinical_owner all scram-sha-256
-            host all identity_owner,clinical_owner all reject
+            {{hbaRules}}
             host all all all scram-sha-256
             EOF
 
             su - postgres -c "pg_ctl -D /tmp/pgdata -l /tmp/pg.log start >/dev/null"
             su - postgres -c "psql -v ON_ERROR_STOP=1 -d postgres" <<SQL
-            CREATE ROLE identity_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-            CREATE ROLE clinical_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
             CREATE DATABASE app;
-            CREATE DATABASE identity OWNER identity_owner;
-            CREATE DATABASE clinical OWNER clinical_owner;
+            {{roleAndDatabaseSql}}
             SQL
-            exec su - postgres -c "pg_ctl -D /tmp/pgdata stop >/dev/null && postgres -D /tmp/pgdata"
+            su - postgres -c "pg_ctl -D /tmp/pgdata stop >/dev/null"
+            su - postgres -c "pg_ctl -D /tmp/pgdata -l /tmp/pg.log -w start >/dev/null"
+            echo 'Synthetic tenant databases ready'
+            exec tail -f /tmp/pg.log
             """;
 
         await using var pgContainer = new ContainerBuilder("postgres:17-alpine")
             .WithPortBinding(5432, true)
             .WithCommand("bash", "-c", startupScript.Replace("\r\n", "\n", StringComparison.Ordinal))
-            .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("database system is ready to accept connections"))
+            .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Synthetic tenant databases ready"))
             .Build();
 
         await pgContainer.StartAsync(ct);
@@ -81,7 +96,6 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
         await File.WriteAllBytesAsync(Path.Combine(trustDir, "ca.crt"), caBytes, ct);
 
         var tenantId = Guid.NewGuid();
-        var options = CreateEnabledOptions();
         options.ServiceDatabases.PostgreSqlPort = port;
         options.ServiceDatabases.TlsTrust.TrustDirectory = trustDir;
         var verifier = new NpgsqlServiceDatabaseSqlVerifier(
@@ -98,40 +112,28 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
         Assert.Equal("PG_INFRASTRUCTURE_UNREACHABLE", unreachable.ErrorCode);
 
         // 3. Activar LOGIN con contraseñas SCRAM independientes (simulando reconciliacion de DatabaseRole)
-        const string identityPassword = "IdRealTestPass_05B!";
-        const string clinicalPassword = "ClRealTestPass_05B!";
-        await pgContainer.ExecAsync(
-            [
-                "su", "-", "postgres", "-c",
-                $"psql -v ON_ERROR_STOP=1 -d postgres -c \"ALTER ROLE identity_owner WITH LOGIN PASSWORD '{identityPassword}'; ALTER ROLE clinical_owner WITH LOGIN PASSWORD '{clinicalPassword}';\""
-            ],
-            ct);
+        var passwords = targets.ToDictionary(
+            target => target.ServiceKey, _ => Convert.ToHexString(RandomNumberGenerator.GetBytes(32)), StringComparer.Ordinal);
+        Assert.Equal(targets.Count, passwords.Values.Distinct(StringComparer.Ordinal).Count());
+        var loginSql = string.Join(' ', targets.Select(target =>
+            $"ALTER ROLE {target.RoleName} WITH LOGIN PASSWORD '{passwords[target.ServiceKey]}';"));
+        var enabledLogin = await pgContainer.ExecAsync(
+            ["su", "-", "postgres", "-c", $"psql -v ON_ERROR_STOP=1 -d postgres -c \"{loginSql}\""], ct);
+        Assert.Equal(0, enabledLogin.ExitCode);
 
         // 4. Revocar CONNECT FROM PUBLIC como cada propietario en TLS y validar ACL/privilegios
-        var revokeIdentity = await verifier.RevokePublicConnectAndVerifyOwnerSessionAsync(
-            tenantId,
-            host,
-            port,
-            ServiceDatabaseTarget.Identity,
-            ServiceDatabaseTarget.Clinical,
-            identityPassword,
-            ct);
-        Assert.Equal(ServiceDatabaseSqlVerificationOutcome.Passed, revokeIdentity.Outcome);
-
-        var revokeClinical = await verifier.RevokePublicConnectAndVerifyOwnerSessionAsync(
-            tenantId,
-            host,
-            port,
-            ServiceDatabaseTarget.Clinical,
-            ServiceDatabaseTarget.Identity,
-            clinicalPassword,
-            ct);
-        Assert.Equal(ServiceDatabaseSqlVerificationOutcome.Passed, revokeClinical.Outcome);
+        foreach (var target in targets)
+        {
+            var other = target == ServiceDatabaseTarget.Identity ? ServiceDatabaseTarget.Clinical : ServiceDatabaseTarget.Identity;
+            var result = await verifier.RevokePublicConnectAndVerifyOwnerSessionAsync(
+                tenantId, host, port, target, other, passwords[target.ServiceKey], ct);
+            Assert.Equal(ServiceDatabaseSqlVerificationOutcome.Passed, result.Outcome);
+        }
 
         // 5. Verificar que un propietario puede operar su propio esquema (y dentro del contenedor escucha en 5432)
         var ownerSchemaResult = await pgContainer.ExecAsync(
             [
-                "env", $"PGPASSWORD={identityPassword}",
+                "env", $"PGPASSWORD={passwords[ServiceDatabaseTarget.Identity.ServiceKey]}",
                 "psql", "host=127.0.0.1 port=5432 dbname=identity user=identity_owner sslmode=require",
                 "-c", "CREATE TABLE plat05b_schema_probe (id INT PRIMARY KEY); DROP TABLE plat05b_schema_probe;"
             ],
@@ -139,11 +141,6 @@ public sealed class CloudNativePgServiceDatabasesIntegrationTests(PostgreSqlFixt
         Assert.Equal(0, ownerSchemaResult.ExitCode);
 
         // 6. Matriz negativa post-LOGIN completa (10 combinaciones rechazadas, incluyendo base 'app' de CNPG)
-        var passwords = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            [ServiceDatabaseTarget.Identity.ServiceKey] = identityPassword,
-            [ServiceDatabaseTarget.Clinical.ServiceKey] = clinicalPassword
-        };
         var negativeMatrix = await verifier.VerifyPostLoginNegativeMatrixAsync(tenantId, host, port, passwords, ct);
         Assert.Equal(ServiceDatabaseSqlVerificationOutcome.Passed, negativeMatrix.Outcome);
 

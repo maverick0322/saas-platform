@@ -16,9 +16,13 @@ internal sealed class CloudNativePgProvisioningStageExecutor(
     ClinicalPreparationStageHandler? clinicalHandler = null,
     IdentityPreparationStageHandler? identityHandler = null,
     ClinicalPreparationOptions? clinicalOptions = null,
-    IdentityPreparationOptions? identityOptions = null) : IProvisioningStageExecutor
+    IdentityPreparationOptions? identityOptions = null,
+    bool requireCurrentServiceDatabaseEvidence = false) : IProvisioningStageExecutor
 {
     public bool SupportsRealProvisioning => true;
+
+    public bool RequiresCurrentServiceDatabaseEvidence =>
+        requireCurrentServiceDatabaseEvidence || options.ServiceDatabases.PreparationProviders.Count > 0;
 
     public bool SupportsStage(ProvisioningStage stage)
         => stage switch
@@ -164,10 +168,7 @@ internal sealed class CloudNativePgProvisioningStageExecutor(
                     clusterName,
                     context.TenantId,
                     evaluation.ErrorCode);
-                return new ProvisioningStageResult(
-                    ProvisioningStageOutcomeKind.TerminalFailure,
-                    ErrorCode: evaluation.ErrorCode,
-                    ErrorSummary: evaluation.ErrorSummary);
+                return CloudNativePgClusterEvaluator.MapConflict(evaluation);
 
             case CloudNativePgClusterEvaluationKind.Reconciling:
                 return await WaitForReadinessAsync(
@@ -264,10 +265,7 @@ internal sealed class CloudNativePgProvisioningStageExecutor(
                                 options.Namespace,
                                 clusterName,
                                 evaluation.ErrorCode);
-                            return new ProvisioningStageResult(
-                                ProvisioningStageOutcomeKind.TerminalFailure,
-                                ErrorCode: evaluation.ErrorCode,
-                                ErrorSummary: evaluation.ErrorSummary);
+                            return CloudNativePgClusterEvaluator.MapConflict(evaluation);
 
                         case CloudNativePgClusterEvaluationKind.Reconciling:
                             break;

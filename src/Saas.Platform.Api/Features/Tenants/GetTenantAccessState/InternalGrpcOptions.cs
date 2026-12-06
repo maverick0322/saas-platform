@@ -15,7 +15,7 @@ public sealed class InternalGrpcConsumerOptions
 /// <summary>
 /// Configuración del servidor gRPC interno de Platform (<c>TenantAccessService</c>).
 /// Permanece deshabilitado por defecto. Cuando se habilita exige TLS (certificado y clave PEM externos)
-/// y una colección explícita de consumidores autorizados (Identity, Clinical, Billing), cada uno con su credencial.
+/// y una colección explícita de consumidores autorizados, cada uno con su credencial.
 /// </summary>
 public sealed class InternalGrpcOptions
 {
@@ -24,6 +24,9 @@ public sealed class InternalGrpcOptions
     public const string IdentityConsumerId = "Identity";
     public const string ClinicalConsumerId = "Clinical";
     public const string BillingConsumerId = "Billing";
+    public const string AgendaConsumerId = "Agenda";
+    public const string DocumentsConsumerId = "Documents";
+    public const string PrescriptionConsumerId = "Prescription";
     public const int DefaultHttpPort = 8080;
     public const int DefaultGrpcPort = 8092;
 
@@ -31,7 +34,8 @@ public sealed class InternalGrpcOptions
     private const string ConsumersSetting = "Consumers";
     private const string ConsumerServiceKeySetting = "ServiceKey";
 
-    private static readonly string[] AuthorizedConsumerIds = [IdentityConsumerId, ClinicalConsumerId, BillingConsumerId];
+    private static readonly string[] AuthorizedConsumerIds =
+        [IdentityConsumerId, ClinicalConsumerId, BillingConsumerId, AgendaConsumerId, DocumentsConsumerId, PrescriptionConsumerId];
 
     public bool Enabled { get; set; }
 

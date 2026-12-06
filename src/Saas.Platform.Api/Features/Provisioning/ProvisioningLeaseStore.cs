@@ -36,7 +36,8 @@ public sealed record AcquiredProvisioningOperation(
     string? ClinicalMigrationVersion,
     string? InitialAdminAccountId,
     uint? ClinicalEncryptionKeyVersion = null,
-    byte[]? ClinicalEncryptionKeyFingerprint = null)
+    byte[]? ClinicalEncryptionKeyFingerprint = null,
+    bool HasCurrentServiceDatabaseEvidence = false)
 {
     public AcquiredProvisioningOperation WithClinicalEncryptionKeyEvidence(uint keyVersion, byte[] fingerprint)
     {
@@ -67,7 +68,9 @@ public sealed record AcquiredProvisioningOperation(
             },
             ProvisioningStage.ServiceDatabases => this with
             {
-                ServiceDatabasesStageState = ProvisioningStageState.Confirmed
+                ServiceDatabasesStageState = ProvisioningStageState.Confirmed,
+                HasCurrentServiceDatabaseEvidence = HasCurrentServiceDatabaseEvidence ||
+                    technicalReference == ServiceDatabasePreparationEvidence.CurrentRevision
             },
             ProvisioningStage.ClinicalPreparation => this with
             {
@@ -252,7 +255,9 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                 op.clinical_migration_version,
                 op.initial_admin_account_id,
                 op.clinical_encryption_key_version,
-                op.clinical_encryption_key_fingerprint
+                op.clinical_encryption_key_fingerprint,
+                EXISTS (SELECT 1 FROM platform.service_database_preparation_evidence AS evidence
+                        WHERE evidence.operation_id = op.id AND evidence.revision = @preparationRevision)
             FROM platform.tenant_provisioning_operations AS op
             INNER JOIN platform.tenants AS t ON t.id = op.tenant_id
             WHERE op.id = @operationId;
@@ -285,6 +290,7 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         await using (var loadCommand = new NpgsqlCommand(loadSql, connection, transaction))
         {
             loadCommand.Parameters.AddWithValue("operationId", acquiredId.Value);
+            loadCommand.Parameters.AddWithValue("preparationRevision", ServiceDatabasePreparationEvidence.CurrentRevision);
 
             await using var reader = await loadCommand.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
@@ -312,7 +318,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                     ClinicalMigrationVersion: reader.IsDBNull(16) ? null : reader.GetString(16),
                     InitialAdminAccountId: reader.IsDBNull(17) ? null : reader.GetString(17),
                     ClinicalEncryptionKeyVersion: reader.IsDBNull(18) ? null : checked((uint)reader.GetInt64(18)),
-                    ClinicalEncryptionKeyFingerprint: reader.IsDBNull(19) ? null : reader.GetFieldValue<byte[]>(19));
+                    ClinicalEncryptionKeyFingerprint: reader.IsDBNull(19) ? null : reader.GetFieldValue<byte[]>(19),
+                    HasCurrentServiceDatabaseEvidence: reader.GetBoolean(20));
             }
         }
 
@@ -390,8 +397,25 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
 
+        var recordsCurrentEvidence = stage == ProvisioningStage.ServiceDatabases &&
+            sanitizedRef == ServiceDatabasePreparationEvidence.CurrentRevision;
+        if (recordsCurrentEvidence)
+        {
+            sql = $"""
+                WITH confirmed AS ({sql.TrimEnd().TrimEnd(';')} RETURNING id)
+                INSERT INTO platform.service_database_preparation_evidence (operation_id, revision, confirmed_at_utc)
+                SELECT id, @preparationRevision, @utcNow FROM confirmed
+                ON CONFLICT (operation_id, revision) DO UPDATE
+                SET confirmed_at_utc = EXCLUDED.confirmed_at_utc;
+                """;
+        }
+
         await using var command = new NpgsqlCommand(sql, connection);
         AddFenceParameters(command, token, nowUtc);
+        if (recordsCurrentEvidence)
+        {
+            command.Parameters.AddWithValue("preparationRevision", ServiceDatabasePreparationEvidence.CurrentRevision);
+        }
         if (refColumn is not null && sanitizedRef is not null)
         {
             command.Parameters.AddWithValue("technicalReference", sanitizedRef);
@@ -598,7 +622,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         TimeProvider timeProvider,
         bool realProvisioningAdaptersUsed,
         bool realActivationEnabled,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        bool requireCurrentServiceDatabaseEvidence = false) =>
         TryCompleteAndActivateTenantAsync(
             token,
             expectedTenantId,
@@ -609,7 +634,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
             beforeCommitHook: null,
             commitOverride: null,
             reconciliationConnectionStringOverride: null,
-            reconciliationLockTimeoutOverride: null);
+            reconciliationLockTimeoutOverride: null,
+            requireCurrentServiceDatabaseEvidence: requireCurrentServiceDatabaseEvidence);
 
     internal async Task<TenantActivationResult> TryCompleteAndActivateTenantAsync(
         ProvisioningLeaseToken token,
@@ -621,7 +647,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         Func<CancellationToken, Task>? beforeCommitHook,
         Func<NpgsqlTransaction, CancellationToken, Task>? commitOverride = null,
         string? reconciliationConnectionStringOverride = null,
-        TimeSpan? reconciliationLockTimeoutOverride = null)
+        TimeSpan? reconciliationLockTimeoutOverride = null,
+        bool requireCurrentServiceDatabaseEvidence = false)
     {
         ArgumentNullException.ThrowIfNull(token);
         ArgumentNullException.ThrowIfNull(timeProvider);
@@ -672,7 +699,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                 token,
                 effectiveUtcNow,
                 realProvisioningAdaptersUsed,
-                realActivationEnabled);
+                realActivationEnabled,
+                requireCurrentServiceDatabaseEvidence);
 
             if (validationOutcome is not null)
             {
@@ -1046,14 +1074,17 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                    clinical_migration_version,
                    clinical_encryption_key_version,
                    clinical_encryption_key_fingerprint,
-                   initial_admin_account_id
-            FROM platform.tenant_provisioning_operations
+                   initial_admin_account_id,
+                   EXISTS (SELECT 1 FROM platform.service_database_preparation_evidence AS evidence
+                           WHERE evidence.operation_id = op.id AND evidence.revision = @preparationRevision)
+            FROM platform.tenant_provisioning_operations AS op
             WHERE id = @operationId
             FOR UPDATE;
             """;
 
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("operationId", operationId);
+        command.Parameters.AddWithValue("preparationRevision", ServiceDatabasePreparationEvidence.CurrentRevision);
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
@@ -1076,7 +1107,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
             ClinicalMigrationVersion: reader.IsDBNull(11) ? null : reader.GetString(11),
             ClinicalEncryptionKeyVersion: reader.IsDBNull(12) ? null : checked((uint)reader.GetInt64(12)),
             ClinicalEncryptionKeyFingerprint: reader.IsDBNull(13) ? null : reader.GetFieldValue<byte[]>(13),
-            InitialAdminAccountId: reader.IsDBNull(14) ? null : reader.GetString(14));
+            InitialAdminAccountId: reader.IsDBNull(14) ? null : reader.GetString(14),
+            HasCurrentServiceDatabaseEvidence: reader.GetBoolean(15));
     }
 
     private static async Task<LockedActivationTenantRow?> LockTenantForActivationAsync(
@@ -1115,7 +1147,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         ProvisioningLeaseToken token,
         DateTimeOffset nowUtc,
         bool realProvisioningAdaptersUsed,
-        bool realActivationEnabled)
+        bool realActivationEnabled,
+        bool requireCurrentServiceDatabaseEvidence)
     {
         if (opRow.Status == ProvisioningOperationStatus.Completed
             && tenantRow.OperationalState == TenantOperationalState.Activa
@@ -1146,7 +1179,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         var prerequisites = new TenantActivationPrerequisites(
             TenantDatabaseInstanceReady: opRow.InfrastructureStageState == ProvisioningStageState.Confirmed,
             InfrastructureResourceRef: opRow.InfrastructureResourceRef,
-            ServiceDatabasesPrepared: opRow.ServiceDatabasesStageState == ProvisioningStageState.Confirmed,
+            ServiceDatabasesPrepared: opRow.ServiceDatabasesStageState == ProvisioningStageState.Confirmed &&
+                (!requireCurrentServiceDatabaseEvidence || opRow.HasCurrentServiceDatabaseEvidence),
             ClinicalPrepared: opRow.ClinicalStageState == ProvisioningStageState.Confirmed,
             ClinicalMigrationVersion: opRow.ClinicalMigrationVersion,
             ClinicalEncryptionKeyVersion: opRow.ClinicalEncryptionKeyVersion,
@@ -1314,7 +1348,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         string? ClinicalMigrationVersion,
         uint? ClinicalEncryptionKeyVersion,
         byte[]? ClinicalEncryptionKeyFingerprint,
-        string? InitialAdminAccountId);
+        string? InitialAdminAccountId,
+        bool HasCurrentServiceDatabaseEvidence);
 
     private sealed record LockedActivationTenantRow(
         Guid TenantId,
@@ -1373,7 +1408,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         Func<ProvisioningStage, bool> isStageSupported,
         CancellationToken cancellationToken,
         bool realActivationEnabled = false,
-        Func<Guid, Guid, uint, byte[], ClinicalKeyBackupEvidenceResult>? validateClinicalKeyBackupEvidence = null)
+        Func<Guid, Guid, uint, byte[], ClinicalKeyBackupEvidenceResult>? validateClinicalKeyBackupEvidence = null,
+        bool requireCurrentServiceDatabaseEvidence = false)
     {
         if (operationId == Guid.Empty)
         {
@@ -1391,7 +1427,8 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
 
-        var row = await LockOperationForResumptionAsync(connection, transaction, operationId, cancellationToken);
+        var row = await LockOperationForResumptionAsync(connection, transaction, operationId,
+            requireCurrentServiceDatabaseEvidence, cancellationToken);
         if (row is null)
         {
             await SafeRollbackAsync(transaction);
@@ -1468,6 +1505,7 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid operationId,
+        bool requireCurrentServiceDatabaseEvidence,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -1489,7 +1527,9 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
                    op.clinical_migration_version,
                    op.clinical_encryption_key_version,
                    op.clinical_encryption_key_fingerprint,
-                   op.initial_admin_account_id
+                   op.initial_admin_account_id,
+                   EXISTS (SELECT 1 FROM platform.service_database_preparation_evidence AS evidence
+                           WHERE evidence.operation_id = op.id AND evidence.revision = @preparationRevision)
             FROM platform.tenant_provisioning_operations AS op
             INNER JOIN platform.tenants AS t ON t.id = op.tenant_id
             WHERE op.id = @operationId
@@ -1498,6 +1538,7 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
 
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("operationId", operationId);
+        command.Parameters.AddWithValue("preparationRevision", ServiceDatabasePreparationEvidence.CurrentRevision);
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
@@ -1507,6 +1548,11 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
 
         var infraState = reader.GetString(9);
         var dbState = reader.GetString(10);
+        var lastErrorCode = reader.IsDBNull(5) ? null : reader.GetString(5);
+        if (requireCurrentServiceDatabaseEvidence && !reader.GetBoolean(19) && lastErrorCode == "ADAPTER_NOT_CONFIGURED")
+        {
+            dbState = "VERIFICATION_REQUIRED";
+        }
         var clinicalState = reader.GetString(11);
         var identityState = reader.GetString(12);
 
@@ -1516,7 +1562,7 @@ public sealed class ProvisioningLeaseStore(PlatformDbContext dbContext)
             MaxActiveAccounts: reader.IsDBNull(2) ? null : reader.GetInt32(2),
             Status: reader.GetString(3),
             ManualInterventionRequired: reader.GetBoolean(4),
-            LastErrorCode: reader.IsDBNull(5) ? null : reader.GetString(5),
+            LastErrorCode: lastErrorCode,
             LeaseOwner: reader.IsDBNull(6) ? null : reader.GetString(6),
             LeaseUntilUtc: reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7),
             AttemptCount: reader.GetInt32(8),

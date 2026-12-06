@@ -98,3 +98,7 @@
 - El certificado sintético tiene SAN DNS `localhost`. La prueba completa la llamada gRPC por HTTPS con ese nombre y usa la misma CA para consultar el mismo listener mediante `127.0.0.1`, dirección ausente del SAN. La excepción de autenticación TLS permite distinguir este rechazo de un fallo de DNS o de conexión TCP.
 - Se conservan las comprobaciones independientes de CA no confiable y rechazo de h2c. La interoperabilidad en vivo con Identity y Clinical sigue pendiente, al igual que la implementación del cliente en Clinical.
 - El [contrato Platform–Identity](contracts/INTEGRACION_PLATFORM_IDENTITY_v1.md) recoge el estado de los canales y sus requisitos de transporte.
+
+## Consumidores de PLAT-INT-02
+
+La lista actual acepta Identity, Clinical, Billing, Agenda, Documents y Prescription. Configure una clave base64url independiente por consumidor en `InternalGrpc__Consumers__<consumidor>__ServiceKey`. Cada consumidor mantiene su conexión HTTPS al puerto 8092. El contrato `vital.platform_identity.v1` conserva el campo opcional `uses_billing` con tag 8 y la decisión de vigencia mediante `may_authenticate`.

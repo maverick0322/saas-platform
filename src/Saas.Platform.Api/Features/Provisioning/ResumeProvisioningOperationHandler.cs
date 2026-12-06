@@ -36,7 +36,8 @@ public sealed class ResumeProvisioningOperationHandler(
             clinicalKeyBackupEvidenceValidator is null
                 ? null
                 : (tenantId, opId, keyVersion, fingerprint) =>
-                    clinicalKeyBackupEvidenceValidator.Validate(tenantId, opId, keyVersion, fingerprint));
+                    clinicalKeyBackupEvidenceValidator.Validate(tenantId, opId, keyVersion, fingerprint),
+            requireCurrentServiceDatabaseEvidence: stageExecutor.RequiresCurrentServiceDatabaseEvidence);
 
         if (result.Resumed)
         {

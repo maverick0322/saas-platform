@@ -114,6 +114,34 @@ public sealed class TenantBillingApplicabilityTests(PostgreSqlFixture fixture)
         Assert.Equal(false, explicitlyDisabled.Tenant!.UsesBilling);
     }
 
+    [Theory]
+    [InlineData("Agenda")]
+    [InlineData("Documents")]
+    [InlineData("Prescription")]
+    public void TenantAccessConsumer_RequiresIndependentCredential(string consumer)
+    {
+        var first = InternalGrpcTestPkiBundle.GenerateCredential();
+        var second = InternalGrpcTestPkiBundle.GenerateCredential();
+        var options = new InternalGrpcOptions
+        {
+            Enabled = true,
+            ServerCertificatePath = "synthetic.pem",
+            ServerPrivateKeyPath = "synthetic.key",
+            Consumers =
+            {
+                ["Identity"] = new() { ServiceKey = first },
+                [consumer] = new() { ServiceKey = second }
+            }
+        };
+        options.ValidateWhenEnabled(8080);
+        var auth = InternalGrpcConsumerAuthenticator.Create(options);
+        Assert.Equal(consumer, auth.Authenticate(second));
+        Assert.Null(auth.Authenticate(InternalGrpcTestPkiBundle.GenerateCredential()));
+
+        options.Consumers[consumer].ServiceKey = first;
+        Assert.Throws<InvalidOperationException>(() => options.ValidateWhenEnabled(8080));
+    }
+
     [Fact]
     public void InternalGrpcOptions_Accepts_Billing_Consumer_With_Independent_Credential()
     {
