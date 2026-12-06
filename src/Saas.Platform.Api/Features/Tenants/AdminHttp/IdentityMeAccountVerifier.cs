@@ -174,10 +174,12 @@ internal sealed class IdentityMeAccountVerifier(
         var tenantIdCount = 0;
         var activeCount = 0;
         var roleCount = 0;
+        var mustChangePasswordCount = 0;
         JsonElement idElement = default;
         JsonElement tenantIdElement = default;
         JsonElement activeElement = default;
         JsonElement roleElement = default;
+        JsonElement mustChangePasswordElement = default;
 
         foreach (var prop in root.EnumerateObject())
         {
@@ -233,16 +235,28 @@ internal sealed class IdentityMeAccountVerifier(
                 roleCount++;
                 roleElement = prop.Value;
             }
+            else if (string.Equals(prop.Name, "mustChangePassword", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.Equals(prop.Name, "mustChangePassword", StringComparison.Ordinal))
+                {
+                    return IdentityAccountVerificationOutcome.Unavailable;
+                }
+
+                mustChangePasswordCount++;
+                mustChangePasswordElement = prop.Value;
+            }
         }
 
-        if (idCount != 1 || tenantIdCount != 1 || activeCount != 1 || roleCount != 1)
+        if (idCount != 1 || tenantIdCount != 1 || activeCount != 1 || roleCount != 1
+            || mustChangePasswordCount != 1)
         {
             logger.LogWarning(
-                "Identity /v1/auth/me payload had missing or duplicated security properties (id={IdCount}, tenantId={TenantIdCount}, active={ActiveCount}, role={RoleCount}) for SuperAdmin subject {SubjectId}.",
+                "Identity /v1/auth/me payload had missing or duplicated security properties (id={IdCount}, tenantId={TenantIdCount}, active={ActiveCount}, role={RoleCount}, mustChangePassword={PasswordChangeCount}) for SuperAdmin subject {SubjectId}.",
                 idCount,
                 tenantIdCount,
                 activeCount,
                 roleCount,
+                mustChangePasswordCount,
                 expectedSubjectId);
             return IdentityAccountVerificationOutcome.Unavailable;
         }
@@ -274,10 +288,11 @@ internal sealed class IdentityMeAccountVerifier(
             return IdentityAccountVerificationOutcome.Unavailable;
         }
 
-        if (activeElement.ValueKind != JsonValueKind.True && activeElement.ValueKind != JsonValueKind.False)
+        if (activeElement.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || mustChangePasswordElement.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
         {
             logger.LogWarning(
-                "Identity /v1/auth/me payload had non-boolean 'active' for SuperAdmin subject {SubjectId}.",
+                "Identity /v1/auth/me payload had a non-boolean account status for SuperAdmin subject {SubjectId}.",
                 expectedSubjectId);
             return IdentityAccountVerificationOutcome.Unavailable;
         }
@@ -291,7 +306,7 @@ internal sealed class IdentityMeAccountVerifier(
             return IdentityAccountVerificationOutcome.Unavailable;
         }
 
-        if (!activeElement.GetBoolean()
+        if (!activeElement.GetBoolean() || mustChangePasswordElement.GetBoolean()
             || !string.Equals(roleElement.GetString(), IdentityClosedRoles.SuperAdmin, StringComparison.Ordinal))
         {
             return IdentityAccountVerificationOutcome.Forbidden;

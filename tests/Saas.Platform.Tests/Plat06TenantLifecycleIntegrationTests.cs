@@ -360,7 +360,7 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
         var seeded = await SeedTenantWithCompletedProvisioningAsync(dbConn, "clinica-p06-auth", clock, maxAccounts: 15, makeActive: true, ct);
 
         var nextIdentityStatus = HttpStatusCode.OK;
-        var identityBody = $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}""";
+        var identityBody = $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""";
         var throwTransport = false;
 
         var identityHandler = new StubIdentityHttpHandler(_ =>
@@ -411,7 +411,7 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
 
         // SuperAdmin inactivo en Identity -> 403 sin mutar DB
         nextIdentityStatus = HttpStatusCode.OK;
-        identityBody = $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":false,"role":"SUPER_ADMIN"}""";
+        identityBody = $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":false,"mustChangePassword":false,"role":"SUPER_ADMIN"}""";
         var someVersion = Guid.NewGuid().ToString("D");
         using var inactiveSuspend = await SendEmptyPostAsync(host.HttpClient, $"/v1/tenants/{seeded.TenantId:D}/suspend", superAdminJwt, ct, expectedVersion: someVersion);
         Assert.Equal(HttpStatusCode.Forbidden, inactiveSuspend.StatusCode);
@@ -752,7 +752,7 @@ public sealed class Plat06TenantLifecycleIntegrationTests(PostgreSqlFixture fixt
         new(_ => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(
-                $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}""",
+                $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""",
                 Encoding.UTF8,
                 "application/json")
         });

@@ -10,8 +10,8 @@ internal static class BiAdminEndpoints
         var group = endpoints.MapGroup("/v1/bi/aggregates")
             .RequireAuthorization(AdminAuthPolicies.SuperAdmin);
 
-        group.MapGet("/tenants-by-state", GetTenantsByStateAsync);
-        group.MapGet("/contracted-capacity", GetContractedCapacityAsync);
+        group.MapGet("/tenants-by-state", GetTenantsByStateAsync).AddEndpointFilter(TenantAdminEndpoints.VerifyAdminReadAsync);
+        group.MapGet("/contracted-capacity", GetContractedCapacityAsync).AddEndpointFilter(TenantAdminEndpoints.VerifyAdminReadAsync);
 
         return endpoints;
     }

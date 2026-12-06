@@ -14,8 +14,8 @@ internal static class PlanAdminEndpoints
             .RequireAuthorization(AdminAuthPolicies.SuperAdmin);
 
         group.MapPost(string.Empty, CreatePlanAsync);
-        group.MapGet(string.Empty, ListPlansAsync);
-        group.MapGet("/{planId}", GetPlanByIdAsync);
+        group.MapGet(string.Empty, ListPlansAsync).AddEndpointFilter(TenantAdminEndpoints.VerifyAdminReadAsync);
+        group.MapGet("/{planId}", GetPlanByIdAsync).AddEndpointFilter(TenantAdminEndpoints.VerifyAdminReadAsync);
 
         return endpoints;
     }
