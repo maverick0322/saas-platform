@@ -25,17 +25,7 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
             return ServiceDatabaseSqlVerificationResult.Terminal(trust.ErrorCode!, trust.ErrorSummary!);
         }
 
-        var probes = new (string Role, string Database, SslMode SslMode)[]
-        {
-            (ServiceDatabaseTarget.Identity.RoleName, ServiceDatabaseTarget.Clinical.DatabaseName, SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Identity.RoleName, ServiceDatabaseTarget.Identity.DatabaseName, SslMode.Disable),
-            (ServiceDatabaseTarget.Identity.RoleName, "app", SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Identity.RoleName, "postgres", SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Clinical.RoleName, ServiceDatabaseTarget.Identity.DatabaseName, SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Clinical.RoleName, ServiceDatabaseTarget.Clinical.DatabaseName, SslMode.Disable),
-            (ServiceDatabaseTarget.Clinical.RoleName, "app", SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Clinical.RoleName, "postgres", SslMode.VerifyFull)
-        };
+        var probes = BuildNegativeProbes(includeTemplate: false);
 
         foreach (var probe in probes)
         {
@@ -193,22 +183,9 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
             return ServiceDatabaseSqlVerificationResult.Terminal(trust.ErrorCode!, trust.ErrorSummary!);
         }
 
-        var identityPassword = servicePasswords[ServiceDatabaseTarget.Identity.ServiceKey];
-        var clinicalPassword = servicePasswords[ServiceDatabaseTarget.Clinical.ServiceKey];
-
-        var matrix = new (string Role, string Password, string Database, SslMode SslMode)[]
-        {
-            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, ServiceDatabaseTarget.Identity.DatabaseName, SslMode.Disable),
-            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, ServiceDatabaseTarget.Clinical.DatabaseName, SslMode.Disable),
-            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, ServiceDatabaseTarget.Clinical.DatabaseName, SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, ServiceDatabaseTarget.Identity.DatabaseName, SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, "app", SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, "app", SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, "postgres", SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, "postgres", SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Identity.RoleName, identityPassword, "template1", SslMode.VerifyFull),
-            (ServiceDatabaseTarget.Clinical.RoleName, clinicalPassword, "template1", SslMode.VerifyFull)
-        };
+        var passwords = ServiceDatabaseTarget.ResolveTargets(options.ServiceDatabases)
+            .ToDictionary(target => target.RoleName, target => servicePasswords[target.ServiceKey], StringComparer.Ordinal);
+        var matrix = BuildNegativeProbes(includeTemplate: true);
 
         foreach (var testCase in matrix)
         {
@@ -217,7 +194,7 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
                 port,
                 testCase.Database,
                 testCase.Role,
-                testCase.Password,
+                passwords[testCase.Role],
                 testCase.SslMode,
                 testCase.SslMode == SslMode.VerifyFull ? trust.CaCertificatePath : null,
                 requireExplicitPgHbaReject: testCase.SslMode == SslMode.Disable,
@@ -509,13 +486,30 @@ internal sealed class NpgsqlServiceDatabaseSqlVerifier(
         return builder.ConnectionString;
     }
 
-    private static string ResolveAllowedDatabaseIdentifier(ServiceDatabaseTarget target)
-        => target.DatabaseName switch
+    private IEnumerable<(string Role, string Database, SslMode SslMode)> BuildNegativeProbes(bool includeTemplate)
+    {
+        var targets = ServiceDatabaseTarget.ResolveTargets(options.ServiceDatabases);
+        foreach (var target in targets)
         {
-            "identity" => "identity",
-            "clinical" => "clinical",
-            _ => throw new InvalidOperationException($"Unsupported target database identifier '{target.DatabaseName}'.")
-        };
+            yield return (target.RoleName, target.DatabaseName, SslMode.Disable);
+            foreach (var other in targets.Where(other => other != target))
+            {
+                yield return (target.RoleName, other.DatabaseName, SslMode.VerifyFull);
+            }
+
+            yield return (target.RoleName, "app", SslMode.VerifyFull);
+            yield return (target.RoleName, "postgres", SslMode.VerifyFull);
+            if (includeTemplate)
+            {
+                yield return (target.RoleName, "template1", SslMode.VerifyFull);
+            }
+        }
+    }
+
+    private static string ResolveAllowedDatabaseIdentifier(ServiceDatabaseTarget target) =>
+        ServiceDatabaseTarget.MandatoryTargets.Contains(target) || ServiceDatabaseTarget.AdditionalTargets.Contains(target)
+            ? target.DatabaseName
+            : throw new InvalidOperationException("Unsupported target database identifier.");
 
     private static bool IsTlsAuthenticationFailure(Exception? exception)
     {

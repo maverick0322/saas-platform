@@ -6,6 +6,7 @@ RUN dotnet restore src/Saas.Platform.Api/Saas.Platform.Api.csproj
 
 COPY docs/contracts/proto/platform_identity/v1/platform_identity.proto docs/contracts/proto/platform_identity/v1/platform_identity.proto
 COPY docs/contracts/proto/platform_clinical/v1/platform_clinical.proto docs/contracts/proto/platform_clinical/v1/platform_clinical.proto
+COPY docs/contracts/proto/tenant_preparation/v1/tenant_preparation.proto docs/contracts/proto/tenant_preparation/v1/tenant_preparation.proto
 COPY src/Saas.Platform.Api/ src/Saas.Platform.Api/
 RUN dotnet publish src/Saas.Platform.Api/Saas.Platform.Api.csproj \
     --configuration Release \

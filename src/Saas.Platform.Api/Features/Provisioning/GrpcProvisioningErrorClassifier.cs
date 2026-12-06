@@ -221,14 +221,14 @@ internal static class GrpcProvisioningErrorClassifier
                 ProvisioningStageOutcomeKind.TerminalFailure,
                 ErrorCode: string.Equals(servicePrefix, "IDENTITY", StringComparison.Ordinal)
                     ? "IDENTITY_PROVISIONING_CONFLICT"
-                    : "CLINICAL_FAILED_PRECONDITION",
+                    : $"{servicePrefix}_FAILED_PRECONDITION",
                 ErrorSummary: $"{servicePrefix} reported failed precondition or request conflict."),
 
             StatusCode.AlreadyExists => new ProvisioningStageResult(
                 ProvisioningStageOutcomeKind.TerminalFailure,
                 ErrorCode: string.Equals(servicePrefix, "IDENTITY", StringComparison.Ordinal)
                     ? "INITIAL_ADMIN_ALREADY_EXISTS"
-                    : "CLINICAL_ALREADY_EXISTS",
+                    : $"{servicePrefix}_ALREADY_EXISTS",
                 ErrorSummary: $"{servicePrefix} reported an already existing conflicting resource."),
 
             _ => new ProvisioningStageResult(

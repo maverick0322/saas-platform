@@ -19,6 +19,14 @@ internal sealed record CloudNativePgClusterEvaluation(
 internal static class CloudNativePgClusterEvaluator
 {
     private const string HealthyClusterPhase = "Cluster in healthy state";
+    private const string LegacyDatabaseRules = "CNPG_LEGACY_PGHBA_UPGRADE_REQUIRED";
+
+    public static ProvisioningStageResult MapConflict(CloudNativePgClusterEvaluation evaluation) =>
+        evaluation.ErrorCode == LegacyDatabaseRules
+            ? new(ProvisioningStageOutcomeKind.AdapterNotConfigured,
+                ErrorCode: "ADAPTER_NOT_CONFIGURED", ErrorSummary: evaluation.ErrorSummary)
+            : new(ProvisioningStageOutcomeKind.TerminalFailure,
+                ErrorCode: evaluation.ErrorCode, ErrorSummary: evaluation.ErrorSummary);
 
     private static readonly HashSet<string> UnrecoverablePhases = new(StringComparer.Ordinal)
     {
@@ -92,8 +100,15 @@ internal static class CloudNativePgClusterEvaluator
                 ErrorSummary: "Existing CloudNativePG cluster specification does not match the approved tenant profile.");
         }
 
-        if (options.ServiceDatabases.Enabled && !HasRequiredServicePgHbaRules(snapshot.PgHbaRules))
+        if (options.ServiceDatabases.Enabled && !HasRequiredServicePgHbaRules(snapshot.PgHbaRules, CloudNativePgClusterSpec.ResolveServicePgHbaRules(options.ServiceDatabases)))
         {
+            if (options.ServiceDatabases.PreparationProviders.Count > 0 && HasRequiredServicePgHbaRules(snapshot.PgHbaRules))
+            {
+                return new(CloudNativePgClusterEvaluationKind.TerminalConflict,
+                    ErrorCode: LegacyDatabaseRules,
+                    ErrorSummary: "Apply the six-service HBA rules to this owned cluster before resuming preparation.");
+            }
+
             return new CloudNativePgClusterEvaluation(
                 CloudNativePgClusterEvaluationKind.TerminalConflict,
                 ErrorCode: "CNPG_PGHBA_NOT_CONFIGURED",
@@ -136,12 +151,6 @@ internal static class CloudNativePgClusterEvaluator
         CloudNativePgOptions options,
         string expectedUid)
     {
-        var baseEvaluation = Evaluate(snapshot, context, options);
-        if (baseEvaluation.Kind != CloudNativePgClusterEvaluationKind.Ready)
-        {
-            return baseEvaluation;
-        }
-
         if (!string.Equals(snapshot.Uid?.Trim(), expectedUid.Trim(), StringComparison.Ordinal))
         {
             return new CloudNativePgClusterEvaluation(
@@ -150,7 +159,13 @@ internal static class CloudNativePgClusterEvaluator
                 ErrorSummary: "Observed Kubernetes cluster UID does not match the confirmed InfrastructureInstance reference.");
         }
 
-        if (!HasRequiredServicePgHbaRules(snapshot.PgHbaRules))
+        var baseEvaluation = Evaluate(snapshot, context, options);
+        if (baseEvaluation.Kind != CloudNativePgClusterEvaluationKind.Ready)
+        {
+            return baseEvaluation;
+        }
+
+        if (!HasRequiredServicePgHbaRules(snapshot.PgHbaRules, CloudNativePgClusterSpec.ResolveServicePgHbaRules(options.ServiceDatabases)))
         {
             return new CloudNativePgClusterEvaluation(
                 CloudNativePgClusterEvaluationKind.TerminalConflict,
@@ -171,16 +186,17 @@ internal static class CloudNativePgClusterEvaluator
         return baseEvaluation;
     }
 
-    public static bool HasRequiredServicePgHbaRules(IReadOnlyList<string>? pgHbaRules)
+    public static bool HasRequiredServicePgHbaRules(IReadOnlyList<string>? pgHbaRules, IReadOnlyList<string>? expectedRules = null)
     {
-        if (pgHbaRules is null || pgHbaRules.Count != CloudNativePgClusterSpec.RequiredServicePgHbaRules.Count)
+        expectedRules ??= CloudNativePgClusterSpec.RequiredServicePgHbaRules;
+        if (pgHbaRules is null || pgHbaRules.Count != expectedRules.Count)
         {
             return false;
         }
 
-        for (var i = 0; i < CloudNativePgClusterSpec.RequiredServicePgHbaRules.Count; i++)
+        for (var i = 0; i < expectedRules.Count; i++)
         {
-            var expected = NormalizeHbaLine(CloudNativePgClusterSpec.RequiredServicePgHbaRules[i]);
+            var expected = NormalizeHbaLine(expectedRules[i]);
             var actual = NormalizeHbaLine(pgHbaRules[i]);
             if (!string.Equals(actual, expected, StringComparison.Ordinal))
             {

@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package vital.tenant_preparation.v1;
+
+option csharp_namespace = "Saas.Contracts.TenantPreparation.V1";
+
+service TenantPreparationService {
+  rpc EnsureTenantReady(EnsureTenantReadyRequest) returns (EnsureTenantReadyResponse);
+}
+
+message EnsureTenantReadyRequest {
+  string tenant_id = 1;
+  string operation_id = 2;
+}
+
+message EnsureTenantReadyResponse {
+  string tenant_id = 1;
+  string operation_id = 2;
+  string service = 3;
+  bool tenant_bound = 4;
+  string migration_version = 5;
+}

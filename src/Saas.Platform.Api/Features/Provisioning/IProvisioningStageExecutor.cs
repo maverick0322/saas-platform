@@ -53,6 +53,8 @@ public interface IProvisioningStageExecutor
 {
     bool SupportsRealProvisioning { get; }
 
+    bool RequiresCurrentServiceDatabaseEvidence => false;
+
     bool SupportsStage(ProvisioningStage stage) => false;
 
     void ValidateStartupConfiguration()

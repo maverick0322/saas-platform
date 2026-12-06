@@ -117,7 +117,8 @@ public sealed class ClinicalPreparationOptions
 
         var dbOptions = cnpgOptions.ServiceDatabases;
         if (MatchesSecret(EncryptionKeySecret, dbOptions.ClinicalDistributionSecret)
-            || MatchesSecret(EncryptionKeySecret, dbOptions.IdentityDistributionSecret))
+            || MatchesSecret(EncryptionKeySecret, dbOptions.IdentityDistributionSecret)
+            || dbOptions.PreparationProviders.Values.Any(provider => MatchesSecret(EncryptionKeySecret, provider.DistributionSecret)))
         {
             throw new InvalidOperationException(
                 "ClinicalPreparation:EncryptionKeySecret must be independent from PostgreSQL connection distribution Secrets.");
