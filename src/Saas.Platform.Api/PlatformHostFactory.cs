@@ -31,7 +31,8 @@ public enum PlatformRuntimeMode
 {
     Api = 0,
     Worker = 1,
-    ResumeOperation = 2
+    ResumeOperation = 2,
+    BackfillServiceDatabases = 3
 }
 
 /// <summary>
@@ -44,6 +45,11 @@ public static class PlatformHostFactory
     {
         foreach (var arg in args)
         {
+            if (string.Equals(arg, "--mode=backfill-service-databases", StringComparison.OrdinalIgnoreCase))
+            {
+                return PlatformRuntimeMode.BackfillServiceDatabases;
+            }
+
             if (string.Equals(arg, "--mode=resume-operation", StringComparison.OrdinalIgnoreCase))
             {
                 return PlatformRuntimeMode.ResumeOperation;
@@ -252,6 +258,11 @@ public static class PlatformHostFactory
                 var cnpgOptions = new CloudNativePgOptions();
                 builder.Configuration.GetSection(CloudNativePgOptions.SectionName).Bind(cnpgOptions);
                 cnpgOptions.Validate();
+                if (builder.Environment.IsProduction() && cnpgOptions.ServiceDatabases.Enabled &&
+                    cnpgOptions.ServiceDatabases.PreparationProviders.Count == 0)
+                {
+                    throw new InvalidOperationException("Production provisioning requires preparation providers for all six service databases.");
+                }
 
                 var clinicalOptions = new ClinicalPreparationOptions();
                 builder.Configuration.GetSection(ClinicalPreparationOptions.SectionName).Bind(clinicalOptions);
@@ -260,6 +271,15 @@ public static class PlatformHostFactory
                 var identityOptions = new IdentityPreparationOptions();
                 builder.Configuration.GetSection(IdentityPreparationOptions.SectionName).Bind(identityOptions);
                 identityOptions.Validate();
+                foreach (var provider in cnpgOptions.ServiceDatabases.PreparationProviders.Values)
+                {
+                    var preparationKey = provider.LoadKey();
+                    if (string.Equals(preparationKey, clinicalOptions.InternalServiceKey, StringComparison.Ordinal) ||
+                        string.Equals(preparationKey, identityOptions.InternalServiceKey, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException("Preparation credentials must be independent for each provider.");
+                    }
+                }
 
                 builder.Services.AddSingleton(cnpgOptions);
                 builder.Services.AddSingleton(clinicalOptions);
@@ -268,6 +288,7 @@ public static class PlatformHostFactory
                 builder.Services.AddSingleton<ICloudNativePgClusterClient, KubernetesCloudNativePgClusterClient>();
                 builder.Services.AddSingleton<ICloudNativePgServiceDatabaseResourcesClient, KubernetesCloudNativePgServiceDatabaseResourcesClient>();
                 builder.Services.AddSingleton<IServiceDatabaseSqlVerifier, NpgsqlServiceDatabaseSqlVerifier>();
+                builder.Services.AddSingleton<IAdditionalTenantPreparation, AdditionalTenantPreparation>();
                 builder.Services.AddSingleton<CloudNativePgServiceDatabasesStageHandler>();
                 builder.Services.AddSingleton<ClinicalEncryptionKeyProvisioner>();
                 builder.Services.AddSingleton<ClinicalKeyBackupEvidenceValidator>();
@@ -275,7 +296,9 @@ public static class PlatformHostFactory
                 builder.Services.AddSingleton<ClinicalPreparationStageHandler>();
                 builder.Services.AddSingleton<IIdentityProvisioningGrpcClient, GrpcIdentityProvisioningClient>();
                 builder.Services.AddSingleton<IdentityPreparationStageHandler>();
-                builder.Services.AddSingleton<IProvisioningStageExecutor, CloudNativePgProvisioningStageExecutor>();
+                var requireEvidence = builder.Environment.IsProduction();
+                builder.Services.AddSingleton<IProvisioningStageExecutor>(services =>
+                    ActivatorUtilities.CreateInstance<CloudNativePgProvisioningStageExecutor>(services, requireEvidence));
                 break;
             }
 
@@ -286,6 +309,7 @@ public static class PlatformHostFactory
         builder.Services.AddScoped<ProvisioningLeaseStore>();
         builder.Services.AddScoped<ProvisioningOperationProcessor>();
         builder.Services.AddScoped<ResumeProvisioningOperationHandler>();
+        builder.Services.AddScoped<BackfillServiceDatabasesHandler>();
 
         if (includeHostedWorkerService)
         {

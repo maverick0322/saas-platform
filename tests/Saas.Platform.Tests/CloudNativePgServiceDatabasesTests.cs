@@ -234,7 +234,7 @@ public sealed class CloudNativePgServiceDatabasesTests
         Assert.Contains("Database=identity", identityDsn, StringComparison.Ordinal);
         Assert.Contains("Username=identity_owner", identityDsn, StringComparison.Ordinal);
         Assert.Contains("SSL Mode=VerifyFull", identityDsn, StringComparison.Ordinal);
-        Assert.Contains("Root Certificate=", identityDsn, StringComparison.Ordinal);
+        Assert.DoesNotContain("Root Certificate=", identityDsn, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("Database=clinical", clinicalDsn, StringComparison.Ordinal);
         Assert.Contains("Username=clinical_owner", clinicalDsn, StringComparison.Ordinal);
 
@@ -243,6 +243,68 @@ public sealed class CloudNativePgServiceDatabasesTests
         var identityStageResult = await executor.ExecuteStageAsync(CreateContext(ProvisioningStage.IdentityPreparation), CancellationToken.None);
         Assert.Equal(ProvisioningStageOutcomeKind.AdapterNotConfigured, clinicalStageResult.Outcome);
         Assert.Equal(ProvisioningStageOutcomeKind.AdapterNotConfigured, identityStageResult.Outcome);
+    }
+
+    [Fact]
+    public async Task SixTargets_StayUnconfirmedOnProviderFailureAndRetryWithoutRecreatingDatabases()
+    {
+        var options = CreateEnabledOptions();
+        foreach (var target in ServiceDatabaseTarget.AdditionalTargets)
+        {
+            options.ServiceDatabases.PreparationProviders.Add(target.ServiceKey, new TenantPreparationProviderOptions
+            {
+                DistributionSecret = new ServiceDistributionSecretOptions
+                {
+                    Namespace = "saas-vital",
+                    Name = $"{target.ServiceKey}-tenant-connections"
+                }
+            });
+        }
+
+        var context = CreateContext(ProvisioningStage.ServiceDatabases);
+        var rules = CloudNativePgClusterSpec.ResolveServicePgHbaRules(options.ServiceDatabases);
+        Assert.Equal(7, rules.Count);
+        Assert.Contains("hostssl billing billing_owner all scram-sha-256", rules);
+        Assert.EndsWith(" all reject", rules[^1]);
+
+        var resources = new InMemoryServiceResourcesClient(options);
+        var clusters = new FakeClusterClient(BuildReadyCluster(options, context, ClusterUid, rules));
+        var sqlVerifier = new RecordingSqlVerifier();
+        var preparation = new RetriablePreparation();
+        var handler = new CloudNativePgServiceDatabasesStageHandler(
+            clusters, resources, sqlVerifier, options, TimeProvider.System,
+            NullLogger<CloudNativePgServiceDatabasesStageHandler>.Instance, preparation);
+
+        var first = await handler.ExecuteAsync(context, CancellationToken.None);
+        Assert.Equal(ProvisioningStageOutcomeKind.TransientFailure, first.Outcome);
+        Assert.Equal(6, resources.Roles.Count);
+        Assert.Equal(6, resources.Databases.Count);
+        Assert.Equal(6, resources.AuthSecretCreateCount);
+        foreach (var target in ServiceDatabaseTarget.ResolveTargets(options.ServiceDatabases))
+        {
+            var dest = ServiceDatabaseTarget.ResolveDistributionSecret(target, options.ServiceDatabases);
+            Assert.True(resources.Secrets[(dest.Namespace, dest.Name)].Data.ContainsKey(
+                ServiceDatabaseTarget.BuildDistributionEntryKey(context.TenantId)));
+        }
+
+        var retry = await handler.ExecuteAsync(context, CancellationToken.None);
+        Assert.Equal(ProvisioningStageOutcomeKind.StageVerified, retry.Outcome);
+        Assert.Equal(6, resources.AuthSecretCreateCount);
+        Assert.Equal(6, resources.CreatedRoleNames.Count);
+        Assert.Equal(2, preparation.Calls);
+    }
+
+    private sealed class RetriablePreparation : IAdditionalTenantPreparation
+    {
+        public int Calls { get; private set; }
+
+        public Task<ProvisioningStageResult?> PrepareAsync(ProvisioningStageContext context, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult<ProvisioningStageResult?>(Calls == 1
+                ? new(ProvisioningStageOutcomeKind.TransientFailure, ErrorCode: "DOCUMENTS_UNAVAILABLE")
+                : null);
+        }
     }
 
     [Fact]
@@ -1067,6 +1129,12 @@ public sealed class CloudNativePgServiceDatabasesTests
                 options.ServiceDatabases.ClinicalDistributionSecret.Namespace,
                 options.ServiceDatabases.ClinicalDistributionSecret.Name,
                 ServiceDatabaseTarget.Clinical);
+            foreach (var target in ServiceDatabaseTarget.AdditionalTargets.Where(
+                target => options.ServiceDatabases.PreparationProviders.ContainsKey(target.ServiceKey)))
+            {
+                var secret = ServiceDatabaseTarget.ResolveDistributionSecret(target, options.ServiceDatabases);
+                Secrets[(secret.Namespace, secret.Name)] = CreateDistributionSecretRecord(secret.Namespace, secret.Name, target);
+            }
         }
 
         private static MutableSecretRecord CreateDistributionSecretRecord(string @namespace, string name, ServiceDatabaseTarget target)

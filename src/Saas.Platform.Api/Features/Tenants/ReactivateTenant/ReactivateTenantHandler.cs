@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using Saas.Platform.Api.Domain;
 using Saas.Platform.Api.Features.Tenants.GetTenantById;
 using Saas.Platform.Api.Persistence;
@@ -51,6 +52,18 @@ public sealed class ReactivateTenantHandler(
 
         var nowUtc = timeProvider.GetUtcNow();
         var operation = await TenantLifecyclePersistence.FindReadOnlyOperationAsync(dbContext, tenant.Id, cancellationToken);
+        if (tenant.OperationalState == TenantOperationalState.Suspendida &&
+            operation?.Status == ProvisioningOperationStatus.Completed &&
+            !await dbContext.Set<ServiceDatabasePreparationEvidence>().AnyAsync(
+                evidence => evidence.OperationId == operation.Id &&
+                    evidence.Revision == ServiceDatabasePreparationEvidence.CurrentRevision,
+                cancellationToken))
+        {
+            return new ReactivateTenantResult(
+                ReactivateTenantStatus.PrerequisiteUnmet,
+                Reason: "The completed provisioning operation must be reconciled to the current service database preparation revision.");
+        }
+
         if (!tenant.TryReactivate(operation, nowUtc, out var domainStatus, out var failureReason))
         {
             var mappedStatus = domainStatus == TenantReactivationStatus.InvalidState

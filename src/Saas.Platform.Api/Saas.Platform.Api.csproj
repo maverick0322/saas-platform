@@ -32,4 +32,7 @@
               Link="Protos\platform_clinical.proto" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Protobuf Include="../../docs/contracts/proto/tenant_preparation/v1/tenant_preparation.proto" GrpcServices="Client" />
+  </ItemGroup>
 </Project>

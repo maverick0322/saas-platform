@@ -195,6 +195,8 @@ public sealed class CloudNativePgServiceDatabasesOptions
 
     public ServiceDistributionSecretOptions ClinicalDistributionSecret { get; set; } = new();
 
+    public Dictionary<string, TenantPreparationProviderOptions> PreparationProviders { get; set; } = new(StringComparer.Ordinal);
+
     public PostgreSqlTlsTrustOptions TlsTrust { get; set; } = new();
 
     public TimeSpan SqlConnectTimeout => TimeSpan.FromSeconds(SqlConnectTimeoutSeconds);
@@ -252,6 +254,49 @@ public sealed class CloudNativePgServiceDatabasesOptions
         {
             throw new InvalidOperationException(
                 "CloudNativePg:ServiceDatabases:IdentityDistributionSecret and ClinicalDistributionSecret must be distinct Kubernetes Secrets.");
+        }
+        ValidatePreparationProviders(clusterNamespace);
+    }
+
+    private void ValidatePreparationProviders(string clusterNamespace)
+    {
+        if (PreparationProviders.Count == 0)
+        {
+            return;
+        }
+
+        var expected = ServiceDatabaseTarget.AdditionalTargets.Select(target => target.ServiceKey).ToHashSet(StringComparer.Ordinal);
+        if (!expected.SetEquals(PreparationProviders.Keys))
+        {
+            throw new InvalidOperationException("PreparationProviders must configure agenda, billing, documents and prescription.");
+        }
+
+        var secrets = new HashSet<(string Namespace, string Name)>
+        {
+            (IdentityDistributionSecret.Namespace, IdentityDistributionSecret.Name),
+            (ClinicalDistributionSecret.Namespace, ClinicalDistributionSecret.Name)
+        };
+        var serviceKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (name, provider) in PreparationProviders)
+        {
+            ValidateDistributionSecret(provider.DistributionSecret, $"PreparationProviders:{name}:DistributionSecret", clusterNamespace);
+            if (!secrets.Add((provider.DistributionSecret.Namespace, provider.DistributionSecret.Name)))
+            {
+                throw new InvalidOperationException("Tenant preparation distribution Secrets must be distinct.");
+            }
+
+            if (!Uri.TryCreate(provider.GrpcAddress, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                uri.UserInfo.Length != 0 || uri.PathAndQuery != "/" || uri.Fragment.Length != 0 ||
+                provider.TimeoutSeconds is < 1 or > 120 || !File.Exists(provider.ServiceKeyFilePath))
+            {
+                throw new InvalidOperationException($"Invalid tenant preparation configuration for service '{name}'.");
+            }
+
+            var key = provider.LoadKey();
+            if (key.Length < 32 || key.Any(ch => ch <= ' ' || ch >= 127 || ch == ',') || !serviceKeys.Add(key))
+            {
+                throw new InvalidOperationException("Tenant preparation requires distinct service credentials.");
+            }
         }
     }
 
