@@ -322,7 +322,7 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
 
             return new HttpResponseMessage(identityStatus)
             {
-                Content = new StringContent($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}""", Encoding.UTF8, "application/json")
+                Content = new StringContent($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""", Encoding.UTF8, "application/json")
             };
         });
 
@@ -486,7 +486,7 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(
-                    $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":{{(identityActive ? "true" : "false")}},"role":"SUPER_ADMIN"}""",
+                    $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":{{(identityActive ? "true" : "false")}},"mustChangePassword":false,"role":"SUPER_ADMIN"}""",
                     Encoding.UTF8,
                     "application/json")
             };
@@ -770,7 +770,7 @@ public sealed class Plat07PlansValidityAndBiIntegrationTests(PostgreSqlFixture f
         new(_ => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(
-                $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}""",
+                $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""",
                 Encoding.UTF8,
                 "application/json")
         });

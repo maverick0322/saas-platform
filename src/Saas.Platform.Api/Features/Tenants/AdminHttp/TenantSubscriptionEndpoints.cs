@@ -11,7 +11,7 @@ internal static class TenantSubscriptionEndpoints
         var group = endpoints.MapGroup("/v1/tenants/{tenantId}/subscription")
             .RequireAuthorization(AdminAuthPolicies.SuperAdmin);
 
-        group.MapGet(string.Empty, GetTenantSubscriptionAsync);
+        group.MapGet(string.Empty, GetTenantSubscriptionAsync).AddEndpointFilter(TenantAdminEndpoints.VerifyAdminReadAsync);
         group.MapPut(string.Empty, UpsertTenantSubscriptionAsync);
 
         return endpoints;

@@ -297,8 +297,9 @@ public sealed partial class AdminHttpPostgreSqlIntegrationTests(PostgreSqlFixtur
             await migratedCtx.Database.MigrateAsync(ct);
         }
 
-        var jwt = _tokens.CreateSuperAdminToken();
-        var identityStub = new StubIdentityHttpHandler(_ => throw new InvalidOperationException("GET must not call Identity."));
+        var subjectId = Guid.NewGuid();
+        var jwt = _tokens.CreateSuperAdminToken(subjectId: subjectId);
+        var identityStub = CreateActiveSuperAdminStub(subjectId);
         await using var host = await AdminTestHost.StartAsync(dbConn, _tokens.PublicKeyPem, identityStub, ct);
 
         // Test invalid pagination bounds -> 400 INVALID_PAGINATION
@@ -625,7 +626,7 @@ public sealed partial class AdminHttpPostgreSqlIntegrationTests(PostgreSqlFixtur
         new(_ => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(
-                $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}""",
+                $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""",
                 Encoding.UTF8,
                 "application/json")
         });

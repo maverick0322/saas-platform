@@ -32,8 +32,8 @@ internal static class TenantAdminEndpoints
             .RequireAuthorization(AdminAuthPolicies.SuperAdmin);
 
         group.MapPost(string.Empty, RegisterTenantAsync);
-        group.MapGet(string.Empty, ListTenantsAsync);
-        group.MapGet("/{tenantId}", GetTenantByIdAsync);
+        group.MapGet(string.Empty, ListTenantsAsync).AddEndpointFilter(VerifyAdminReadAsync);
+        group.MapGet("/{tenantId}", GetTenantByIdAsync).AddEndpointFilter(VerifyAdminReadAsync);
         group.MapPatch("/{tenantId}", UpdateTenantAdminDataAsync);
         group.MapPut("/{tenantId}/quota", UpdateTenantQuotaAsync);
         group.MapPut("/{tenantId}/billing-applicability", UpdateTenantBillingApplicabilityAsync);
@@ -876,6 +876,27 @@ internal static class TenantAdminEndpoints
 
         var verified = await VerifySuperAdminOutcomeAsync(httpContext, identityVerifier, actorSubjectId, bearerToken, cancellationToken);
         return (verified, verified ? actorSubjectId : Guid.Empty);
+    }
+
+    internal static async ValueTask<object?> VerifyAdminReadAsync(
+        EndpointFilterInvocationContext context,
+        EndpointFilterDelegate next)
+    {
+        var httpContext = context.HttpContext;
+        if (!AdminIdentityClaimsValidator.TryGetSubjectId(httpContext.User, out var subjectId)
+            || !TryExtractBearerToken(httpContext.Request, out var bearerToken))
+        {
+            await AdminProblemDetailsWriter.WriteUnauthorizedAsync(httpContext);
+            return Results.Empty;
+        }
+
+        var verifier = httpContext.RequestServices.GetRequiredService<IIdentityAccountVerifier>();
+        if (!await VerifySuperAdminOutcomeAsync(httpContext, verifier, subjectId, bearerToken, httpContext.RequestAborted))
+        {
+            return Results.Empty;
+        }
+
+        return await next(context);
     }
 
     private static async Task<bool> VerifySuperAdminOutcomeAsync(

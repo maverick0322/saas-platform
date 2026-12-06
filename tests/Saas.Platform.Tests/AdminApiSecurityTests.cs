@@ -109,7 +109,7 @@ public sealed class AdminApiSecurityTests(PostgreSqlFixture fixture)
             "--IdentityAuth:TimeoutSeconds=0"
         ]));
 
-        // 8. Mounted PEM file via Jwt:PublicKeyPemPath succeeds cleanly
+        // 8. The mounted PEM accepts the token. An unavailable Identity then blocks the read.
         var tempPemPath = Path.Combine(Path.GetTempPath(), $"plat04b-pub-{Guid.NewGuid():N}.pem");
         try
         {
@@ -128,7 +128,7 @@ public sealed class AdminApiSecurityTests(PostgreSqlFixture fixture)
             using var req = new HttpRequestMessage(HttpMethod.Get, "/v1/tenants");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _tokens.CreateSuperAdminToken());
             var resp = await client.SendAsync(req, TestContext.Current.CancellationToken);
-            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, resp.StatusCode);
 
             await app.StopAsync(TestContext.Current.CancellationToken);
         }
@@ -145,7 +145,7 @@ public sealed class AdminApiSecurityTests(PostgreSqlFixture fixture)
     public async Task JwtAuthentication_RejectsInvalidTokensWith401AndWwwAuthenticate_WithoutCallingIdentity()
     {
         var ct = TestContext.Current.CancellationToken;
-        var stubIdentity = new StubIdentityHttpHandler(_ => throw new InvalidOperationException("Identity must not be called on GET or failed JWT."));
+        var stubIdentity = new StubIdentityHttpHandler(_ => throw new InvalidOperationException("Identity must not be called for a failed JWT."));
 
         await using var host = await AdminTestHost.StartAsync(fixture.ConnectionString, _tokens.PublicKeyPem, stubIdentity, ct);
 
@@ -268,14 +268,34 @@ public sealed class AdminApiSecurityTests(PostgreSqlFixture fixture)
         }
 
         // 1. Account disabled (active: false) -> 403
-        currentResponder = _ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":false,"role":"SUPER_ADMIN"}""");
+        currentResponder = _ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":false,"mustChangePassword":false,"role":"SUPER_ADMIN"}""");
         var respDisabled = await PostAsync("clinica-me-disabled");
         Assert.Equal(HttpStatusCode.Forbidden, respDisabled.StatusCode);
 
         // 2. Role changed to non-SUPER_ADMIN valid role -> 403
-        currentResponder = _ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"ADMIN_CLINICA"}""");
+        currentResponder = _ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"ADMIN_CLINICA"}""");
         var respWrongRole = await PostAsync("clinica-me-role");
         Assert.Equal(HttpStatusCode.Forbidden, respWrongRole.StatusCode);
+
+        currentResponder = _ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":true,"role":"SUPER_ADMIN"}""");
+        using var deniedWrite = await PostAsync("clinica-me-password-change");
+        Assert.Equal(HttpStatusCode.Forbidden, deniedWrite.StatusCode);
+        foreach (var path in new[]
+        {
+            "/v1/tenants",
+            $"/v1/tenants/{Guid.NewGuid():D}",
+            $"/v1/tenants/{Guid.NewGuid():D}/subscription",
+            "/v1/plans",
+            $"/v1/plans/{Guid.NewGuid():D}",
+            "/v1/bi/aggregates/tenants-by-state",
+            "/v1/bi/aggregates/contracted-capacity"
+        })
+        {
+            using var read = new HttpRequestMessage(HttpMethod.Get, path);
+            read.Headers.Authorization = new AuthenticationHeaderValue("Bearer", superAdminJwt);
+            using var deniedRead = await host.Client.SendAsync(read, ct);
+            Assert.Equal(HttpStatusCode.Forbidden, deniedRead.StatusCode);
+        }
 
         // 3. Identity returns 401 -> 401 + WWW-Authenticate
         currentResponder = _ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
@@ -300,10 +320,10 @@ public sealed class AdminApiSecurityTests(PostgreSqlFixture fixture)
         // 5. Incoherent / malformed / unavailable responses -> 503 SERVICE_UNAVAILABLE
         var unavailableResponders = new Func<HttpRequestMessage, HttpResponseMessage>[]
         {
-            _ => JsonOk($$"""{"id":"{{Guid.NewGuid():D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}"""), // different sub
-            _ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":"{{Guid.NewGuid():D}}","active":true,"role":"SUPER_ADMIN"}"""), // non-null tenantId
-            _ => JsonOk($$"""{"id":"{{subjectId:D}}","active":true,"role":"SUPER_ADMIN"}"""), // missing tenantId property
-            _ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"role":"SUPER_ADMIN"}"""), // missing active property
+            _ => JsonOk($$"""{"id":"{{Guid.NewGuid():D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}"""), // different sub
+            _ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":"{{Guid.NewGuid():D}}","active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}"""), // non-null tenantId
+            _ => JsonOk($$"""{"id":"{{subjectId:D}}","active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}"""), // missing tenantId property
+            _ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"mustChangePassword":false,"role":"SUPER_ADMIN"}"""), // missing active property
             _ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true}"""), // missing role property
             _ => JsonOk("""{"not valid json"""), // invalid JSON
             _ => new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("PG Exception details") },
@@ -345,13 +365,13 @@ public sealed class AdminApiSecurityTests(PostgreSqlFixture fixture)
             Assert.Equal(0, await verifyCtx.TenantProvisioningOperations.CountAsync(ct));
         }
 
-        // 7. Coherent active profile forwards the same Bearer token and succeeds (201) -> GETs do NOT call Identity
+        // 7. Coherent active profile forwards the same Bearer token on each read and write.
         var validCallsBefore = stubHandler.CallCount;
         currentResponder = req =>
         {
             Assert.Equal("Bearer", req.Headers.Authorization?.Scheme);
             Assert.Equal(superAdminJwt, req.Headers.Authorization?.Parameter);
-            return JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}""");
+            return JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""");
         };
 
         var createdResp = await PostAsync("clinica-me-ok");
@@ -376,7 +396,7 @@ public sealed class AdminApiSecurityTests(PostgreSqlFixture fixture)
             Assert.Equal(HttpStatusCode.OK, detailResp.StatusCode);
         }
 
-        Assert.Equal(callsAfterCreate, stubHandler.CallCount);
+        Assert.Equal(callsAfterCreate + 2, stubHandler.CallCount);
     }
 
     [Fact]
@@ -473,7 +493,7 @@ public sealed class AdminApiSecurityTests(PostgreSqlFixture fixture)
         var oversizedStreamingHandler = new StubIdentityHttpHandler(_ =>
         {
             var payload = Encoding.UTF8.GetBytes(
-                $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN","pad":"{{padding}}"}""");
+                $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN","pad":"{{padding}}"}""");
             var msg = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StreamContent(new MemoryStream(payload))
@@ -486,18 +506,21 @@ public sealed class AdminApiSecurityTests(PostgreSqlFixture fixture)
 
         // 4b. Response exceeding size limit via Content-Length -> 503 SERVICE_UNAVAILABLE
         var oversizedBufferedHandler = new StubIdentityHttpHandler(_ => JsonOk(
-            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN","pad":"{{padding}}"}"""));
+            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN","pad":"{{padding}}"}"""));
         var oversizedBufferedResp = await PostViaHandlerAsync(oversizedBufferedHandler, "clinica-oversize-len", timeoutSeconds: 2);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, oversizedBufferedResp.StatusCode);
 
         // 5. Duplicated or ambiguous security properties -> 503 SERVICE_UNAVAILABLE
         var duplicateKeyPayloads = new[]
         {
-            $$"""{"id":"{{Guid.NewGuid():D}}","id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}""",
-            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":false,"active":true,"role":"SUPER_ADMIN"}""",
-            $$"""{"id":"{{subjectId:D}}","tenantId":"{{Guid.NewGuid():D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}""",
-            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"ADMIN_CLINICA","role":"SUPER_ADMIN"}""",
-            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":false,"Active":true,"role":"SUPER_ADMIN"}"""
+            $$"""{"id":"{{Guid.NewGuid():D}}","id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""",
+            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":false,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""",
+            $$"""{"id":"{{subjectId:D}}","tenantId":"{{Guid.NewGuid():D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""",
+            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"ADMIN_CLINICA","role":"SUPER_ADMIN"}""",
+            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":false,"Active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""",
+            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}""",
+            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":"false","role":"SUPER_ADMIN"}""",
+            $$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}"""
         };
 
         foreach (var payload in duplicateKeyPayloads)
@@ -520,7 +543,7 @@ public sealed class AdminApiSecurityTests(PostgreSqlFixture fixture)
 
         // 6. Valid Identity response continues allowing tenant registration -> 201 Created
         var validResp = await PostViaHandlerAsync(
-            new StubIdentityHttpHandler(_ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"role":"SUPER_ADMIN"}""")),
+            new StubIdentityHttpHandler(_ => JsonOk($$"""{"id":"{{subjectId:D}}","tenantId":null,"active":true,"mustChangePassword":false,"role":"SUPER_ADMIN"}""")),
             "clinica-fix-valid-01",
             timeoutSeconds: 2);
         Assert.Equal(HttpStatusCode.Created, validResp.StatusCode);
