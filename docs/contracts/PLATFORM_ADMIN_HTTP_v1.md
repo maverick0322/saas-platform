@@ -1,5 +1,7 @@
 # PLAT-04A — Contrato HTTP Administrativo de Platform (`v1` Candidato)
 
+**Vigencia en la versión integrada.** Las lecturas y mutaciones administrativas, incluidos los agregados propietarios, verifican el Bearer en Identity mediante `GET /v1/auth/me`. El perfil debe coincidir con el sujeto global autorizado, estar activo y declarar un único `mustChangePassword: false` booleano. Platform devuelve 403 mientras el cambio sea obligatorio y 503 ante un perfil incompleto o una dependencia no disponible. D-HTTP-01 abajo conserva la decisión histórica PLAT-04B.
+
 - **Estado:** Candidato (`1.0.0-candidate`) ajustado con decisiones incorporadas de forma preliminar para revisión y aprobación formal del responsable antes de `PLAT-04B`.
 - **Alcance de este incremento:** exclusivamente documental. No introduce endpoints HTTP, middleware JWT, migraciones, cambios de dominio ni dependencias de ejecución.
 - **Especificación OpenAPI asociada:** [`platform-admin.v1.yaml`](openapi/platform-admin.v1.yaml) (OpenAPI `3.0.3`).
