@@ -3,6 +3,8 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Mvc;
 using Saas.Platform.Api.Domain;
+using Saas.Platform.Api.Features.Audit;
+using Saas.Platform.Api.Features.Tenants.DeletePendingTenant;
 using Saas.Platform.Api.Features.Tenants.GetTenantById;
 using Saas.Platform.Api.Features.Tenants.ListTenants;
 using Saas.Platform.Api.Features.Tenants.ReactivateTenant;
@@ -39,6 +41,7 @@ internal static class TenantAdminEndpoints
         group.MapPut("/{tenantId}/billing-applicability", UpdateTenantBillingApplicabilityAsync);
         group.MapPost("/{tenantId}/suspend", SuspendTenantAsync);
         group.MapPost("/{tenantId}/reactivate", ReactivateTenantAsync);
+        group.MapDelete("/{tenantId}", DeletePendingTenantAsync);
 
         return endpoints;
     }
@@ -47,6 +50,7 @@ internal static class TenantAdminEndpoints
         HttpContext httpContext,
         IIdentityAccountVerifier identityVerifier,
         RegisterTenantHandler handler,
+        GovernanceAuditService auditService,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
@@ -115,6 +119,15 @@ internal static class TenantAdminEndpoints
                     result.Tenant.InitialProvisioning?.OperationId,
                     traceId,
                     result.Tenant.CreatedAtUtc);
+
+                await auditService.RecordAsync(
+                    result.Tenant.Id,
+                    result.Tenant.PublicId,
+                    result.Tenant.Name,
+                    "TENANT_REGISTERED",
+                    actorSubjectId,
+                    $"Clínica registrada ({result.Tenant.PublicId}) con cuota inicial de {result.Tenant.MaxActiveAccounts} cuentas.",
+                    cancellationToken);
 
                 await WriteDetailsResponseAsync(httpContext, StatusCodes.Status201Created, result.Tenant, cancellationToken);
                 return;
@@ -238,6 +251,7 @@ internal static class TenantAdminEndpoints
         HttpContext httpContext,
         IIdentityAccountVerifier identityVerifier,
         UpdateTenantAdminDataHandler handler,
+        GovernanceAuditService auditService,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
@@ -312,6 +326,17 @@ internal static class TenantAdminEndpoints
                     parsedTenantId.Value,
                     traceId,
                     result.Tenant.UpdatedAtUtc);
+                if (result.Status == UpdateTenantAdminDataStatus.Updated)
+                {
+                    await auditService.RecordAsync(
+                        result.Tenant.Id,
+                        result.Tenant.PublicId,
+                        result.Tenant.Name,
+                        "TENANT_UPDATED",
+                        actorSubjectId,
+                        $"Datos generales actualizados: {result.Tenant.Name}.",
+                        cancellationToken);
+                }
                 await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
                 return;
 
@@ -351,6 +376,7 @@ internal static class TenantAdminEndpoints
         HttpContext httpContext,
         IIdentityAccountVerifier identityVerifier,
         UpdateTenantBillingApplicabilityHandler handler,
+        GovernanceAuditService auditService,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
@@ -422,6 +448,17 @@ internal static class TenantAdminEndpoints
                     result.Tenant.UsesBilling,
                     traceId,
                     result.Tenant.UpdatedAtUtc);
+                if (result.Status == UpdateTenantBillingApplicabilityStatus.Updated)
+                {
+                    await auditService.RecordAsync(
+                        result.Tenant.Id,
+                        result.Tenant.PublicId,
+                        result.Tenant.Name,
+                        "TENANT_BILLING_UPDATED",
+                        actorSubjectId,
+                        $"Módulo de cobranza {(result.Tenant.UsesBilling == true ? "habilitado" : "deshabilitado")}.",
+                        cancellationToken);
+                }
                 await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
                 return;
 
@@ -461,6 +498,7 @@ internal static class TenantAdminEndpoints
         HttpContext httpContext,
         IIdentityAccountVerifier identityVerifier,
         UpdateTenantQuotaHandler handler,
+        GovernanceAuditService auditService,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
@@ -532,6 +570,17 @@ internal static class TenantAdminEndpoints
                     result.Tenant.MaxActiveAccounts,
                     traceId,
                     result.Tenant.UpdatedAtUtc);
+                if (result.Status == UpdateTenantQuotaStatus.Updated)
+                {
+                    await auditService.RecordAsync(
+                        result.Tenant.Id,
+                        result.Tenant.PublicId,
+                        result.Tenant.Name,
+                        "TENANT_QUOTA_UPDATED",
+                        actorSubjectId,
+                        $"Cuota de cuentas activas actualizada a {result.Tenant.MaxActiveAccounts}.",
+                        cancellationToken);
+                }
                 await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
                 return;
 
@@ -597,6 +646,7 @@ internal static class TenantAdminEndpoints
         HttpContext httpContext,
         IIdentityAccountVerifier identityVerifier,
         SuspendTenantHandler handler,
+        GovernanceAuditService auditService,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
@@ -664,6 +714,14 @@ internal static class TenantAdminEndpoints
                         "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} OperationalState={OperationalState} TraceId={TraceId} TimestampUtc={TimestampUtc} SuspensionReason={SuspensionReason}.",
                         "SuspendTenant", result.Status.ToString(), actorSubjectId, parsedTenantId.Value,
                         result.Tenant.OperationalStateCode, traceId, result.Tenant.UpdatedAtUtc, reason);
+                    await auditService.RecordAsync(
+                        result.Tenant.Id,
+                        result.Tenant.PublicId,
+                        result.Tenant.Name,
+                        "TENANT_SUSPENDED",
+                        actorSubjectId,
+                        $"Clínica suspendida. Motivo: {reason}",
+                        cancellationToken);
                 }
                 await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
                 return;
@@ -705,11 +763,109 @@ internal static class TenantAdminEndpoints
         }
     }
 
+    private static async Task DeletePendingTenantAsync(
+        string tenantId,
+        HttpContext httpContext,
+        IIdentityAccountVerifier identityVerifier,
+        DeletePendingTenantHandler handler,
+        GovernanceAuditService auditService,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        var parsedTenantId = await TryParseTenantRouteIdAsync(tenantId, httpContext);
+        if (parsedTenantId is null)
+        {
+            return;
+        }
+
+        var (versionValid, expectedStamp) = await TryParseExpectedTenantVersionAsync(httpContext);
+        if (!versionValid)
+        {
+            return;
+        }
+
+        var (authorized, actorSubjectId) = await TryAuthorizeMutationAsync(httpContext, identityVerifier, cancellationToken);
+        if (!authorized)
+        {
+            return;
+        }
+
+        var logger = loggerFactory.CreateLogger("TenantAdminEndpoints");
+        var traceId = AdminProblemDetailsWriter.ResolveTraceId(httpContext);
+
+        DeletePendingTenantResult result;
+        try
+        {
+            result = await handler.HandleAsync(
+                new DeletePendingTenantCommand(parsedTenantId.Value, expectedStamp),
+                cancellationToken);
+        }
+        catch (Exception ex) when (DatabaseExceptionClassifier.IsPostgreSqlUnavailable(ex))
+        {
+            logger.LogWarning(
+                "PostgreSQL unavailable during administrative operation={OperationType} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                "DeletePendingTenant",
+                actorSubjectId,
+                parsedTenantId.Value,
+                traceId);
+            await AdminProblemDetailsWriter.WriteServiceUnavailableAsync(httpContext);
+            return;
+        }
+
+        switch (result.Status)
+        {
+            case DeletePendingTenantStatus.Deleted:
+                logger.LogInformation(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "DeletePendingTenant", "Deleted", actorSubjectId, parsedTenantId.Value, traceId);
+                await auditService.RecordAsync(
+                    parsedTenantId.Value,
+                    null,
+                    null,
+                    "TENANT_PENDING_DELETED",
+                    actorSubjectId,
+                    $"Clínica pendiente ({parsedTenantId.Value:D}) eliminada antes de su activación.",
+                    cancellationToken);
+                httpContext.Response.StatusCode = StatusCodes.Status204NoContent;
+                return;
+
+            case DeletePendingTenantStatus.NotFound:
+                await AdminProblemDetailsWriter.WriteNotFoundAsync(httpContext);
+                return;
+
+            case DeletePendingTenantStatus.InvalidState:
+                logger.LogWarning(
+                    "Administrative tenant operation={OperationType} Outcome={Outcome} ErrorCode={ErrorCode} ActorSubjectId={ActorSubjectId} TenantId={TenantId} TraceId={TraceId}.",
+                    "DeletePendingTenant",
+                    "InvalidState",
+                    result.ErrorCode,
+                    actorSubjectId,
+                    parsedTenantId.Value,
+                    traceId);
+                await AdminProblemDetailsWriter.WriteStateConflictAsync(
+                    httpContext,
+                    "https://vital.internal/problems/invalid-tenant-state-transition",
+                    "Tenant cannot be deleted",
+                    result.Reason ?? "Only PENDIENTE_ADMIN clinics without provisioning evidence can be deleted.",
+                    result.ErrorCode ?? "TENANT_NOT_PENDING_ADMIN");
+                return;
+
+            case DeletePendingTenantStatus.ConcurrencyConflict:
+                await AdminProblemDetailsWriter.WriteConcurrencyConflictAsync(httpContext);
+                return;
+
+            default:
+                await AdminProblemDetailsWriter.WriteInternalErrorAsync(httpContext);
+                return;
+        }
+    }
+
     private static async Task ReactivateTenantAsync(
         string tenantId,
         HttpContext httpContext,
         IIdentityAccountVerifier identityVerifier,
         ReactivateTenantHandler handler,
+        GovernanceAuditService auditService,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
@@ -765,6 +921,17 @@ internal static class TenantAdminEndpoints
                     result.Tenant.OperationalStateCode,
                     traceId,
                     result.Tenant.UpdatedAtUtc);
+                if (result.Status == ReactivateTenantStatus.Reactivated)
+                {
+                    await auditService.RecordAsync(
+                        result.Tenant.Id,
+                        result.Tenant.PublicId,
+                        result.Tenant.Name,
+                        "TENANT_REACTIVATED",
+                        actorSubjectId,
+                        "Acceso operativo de la clínica reactivado.",
+                        cancellationToken);
+                }
                 await WriteDetailsResponseAsync(httpContext, StatusCodes.Status200OK, result.Tenant, cancellationToken);
                 return;
 
