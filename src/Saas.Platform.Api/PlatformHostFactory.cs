@@ -10,9 +10,11 @@ using Saas.Platform.Api.Features.Bi;
 using Saas.Platform.Api.Features.Plans.CreatePlan;
 using Saas.Platform.Api.Features.Plans.GetPlanById;
 using Saas.Platform.Api.Features.Plans.ListPlans;
+using Saas.Platform.Api.Features.Audit;
 using Saas.Platform.Api.Features.Provisioning;
 using Saas.Platform.Api.Features.Tenants.AdminHttp;
 using Saas.Platform.Api.Features.Tenants.GetTenantAccessState;
+using Saas.Platform.Api.Features.Tenants.DeletePendingTenant;
 using Saas.Platform.Api.Features.Tenants.GetTenantById;
 using Saas.Platform.Api.Features.Tenants.GetTenantSubscription;
 using Saas.Platform.Api.Features.Tenants.ListTenants;
@@ -125,6 +127,8 @@ public static class PlatformHostFactory
         builder.Services.AddScoped<UpdateTenantBillingApplicabilityHandler>();
         builder.Services.AddScoped<SuspendTenantHandler>();
         builder.Services.AddScoped<ReactivateTenantHandler>();
+        builder.Services.AddScoped<DeletePendingTenantHandler>();
+        builder.Services.AddScoped<GovernanceAuditService>();
         builder.Services.AddScoped<CreatePlanHandler>();
         builder.Services.AddScoped<GetPlanByIdHandler>();
         builder.Services.AddScoped<ListPlansHandler>();
@@ -191,6 +195,7 @@ public static class PlatformHostFactory
             app.MapAdminPlanEndpoints();
             app.MapAdminTenantSubscriptionEndpoints();
             app.MapAdminBiEndpoints();
+            app.MapAdminAuditEndpoints();
         }
 
         if (internalGrpcOptions.Enabled)

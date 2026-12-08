@@ -1,4 +1,5 @@
 using Saas.Platform.Api.Domain;
+using Saas.Platform.Api.Features.Audit;
 using Saas.Platform.Api.Features.Tenants.GetTenantSubscription;
 using Saas.Platform.Api.Features.Tenants.UpsertTenantSubscription;
 
@@ -59,6 +60,7 @@ internal static class TenantSubscriptionEndpoints
         HttpContext httpContext,
         IIdentityAccountVerifier identityVerifier,
         UpsertTenantSubscriptionHandler handler,
+        GovernanceAuditService auditService,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
@@ -153,6 +155,17 @@ internal static class TenantSubscriptionEndpoints
                     result.Subscription.CommercialValidityStatusCode,
                     traceId,
                     result.Subscription.UpdatedAtUtc);
+                if (result.Status == UpsertTenantSubscriptionStatus.Updated)
+                {
+                    await auditService.RecordAsync(
+                        parsedTenantId.Value,
+                        null,
+                        null,
+                        "TENANT_SUBSCRIPTION_UPDATED",
+                        actorSubjectId,
+                        $"Vigencia comercial actualizada ({result.Subscription.ValidFrom} a {result.Subscription.ValidUntil}).",
+                        cancellationToken);
+                }
                 await WriteSubscriptionResponseAsync(httpContext, StatusCodes.Status200OK, result.Subscription, cancellationToken);
                 return;
 

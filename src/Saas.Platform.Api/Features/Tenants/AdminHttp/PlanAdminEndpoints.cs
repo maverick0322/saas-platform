@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Saas.Platform.Api.Domain;
+using Saas.Platform.Api.Features.Audit;
 using Saas.Platform.Api.Features.Plans.CreatePlan;
 using Saas.Platform.Api.Features.Plans.GetPlanById;
 using Saas.Platform.Api.Features.Plans.ListPlans;
@@ -24,6 +25,7 @@ internal static class PlanAdminEndpoints
         HttpContext httpContext,
         IIdentityAccountVerifier identityVerifier,
         CreatePlanHandler handler,
+        GovernanceAuditService auditService,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
@@ -87,6 +89,15 @@ internal static class PlanAdminEndpoints
                     result.Plan.MaxActiveAccounts,
                     traceId,
                     result.Plan.CreatedAtUtc);
+
+                await auditService.RecordAsync(
+                    null,
+                    null,
+                    null,
+                    "PLAN_CREATED",
+                    actorSubjectId,
+                    $"Plan comercial '{result.Plan.Name}' ({result.Plan.Code}) creado con capacidad de {result.Plan.MaxActiveAccounts} cuentas.",
+                    cancellationToken);
 
                 httpContext.Response.StatusCode = StatusCodes.Status201Created;
                 await httpContext.Response.WriteAsJsonAsync(
