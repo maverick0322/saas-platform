@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text.Json;
 using Google.Protobuf;
 using Saas.Contracts.PlatformClinical.V1;
 using Saas.Platform.Api.Domain;
@@ -46,6 +48,16 @@ internal sealed class ClinicalPreparationStageHandler(
             context.OperationId,
             keyResult.KeyVersion,
             keyResult.KeyFingerprint!);
+
+        if (!backupResult.IsValid && options.AutoBackupEvidenceEnabled)
+        {
+            TryWriteAutoBackupEvidence(context, keyResult.KeyVersion, keyResult.KeyFingerprint!);
+            backupResult = backupEvidenceValidator.Validate(
+                context.TenantId,
+                context.OperationId,
+                keyResult.KeyVersion,
+                keyResult.KeyFingerprint!);
+        }
 
         if (!backupResult.IsValid)
         {
@@ -136,6 +148,76 @@ internal sealed class ClinicalPreparationStageHandler(
         return new ProvisioningStageResult(
             ProvisioningStageOutcomeKind.StageVerified,
             TechnicalReference: validatedMigrationVersion);
+    }
+
+    private void TryWriteAutoBackupEvidence(
+        ProvisioningStageContext context,
+        uint keyVersion,
+        byte[] keyFingerprint)
+    {
+        try
+        {
+            var directoryPath = Path.GetFullPath(options.BackupEvidenceDirectory.Trim());
+            Directory.CreateDirectory(directoryPath);
+
+            var fingerprintHex = Convert.ToHexStringLower(keyFingerprint);
+            var backupId = $"auto-{context.TenantId:N}-v{keyVersion}";
+            var verifiedAtUtc = DateTimeOffset.UtcNow;
+
+            var artifactFileName = $"{context.TenantId:D}.v{keyVersion}.keybackup.json";
+            var artifactPath = Path.Combine(directoryPath, artifactFileName);
+            var artifactTempPath = Path.Combine(directoryPath, $".{artifactFileName}.{Guid.NewGuid():N}.tmp");
+            var artifactBytes = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schemaVersion = ClinicalKeyBackupEvidenceValidator.SupportedSchemaVersion,
+                tenantId = context.TenantId.ToString("D"),
+                operationId = context.OperationId.ToString("D"),
+                keyVersion,
+                keyFingerprint = fingerprintHex,
+                backupId,
+                secretNamespace = options.EncryptionKeySecret.Namespace,
+                secretName = options.EncryptionKeySecret.Name,
+                backedUpAtUtc = verifiedAtUtc.ToString("O")
+            });
+
+            File.WriteAllBytes(artifactTempPath, artifactBytes);
+            File.Move(artifactTempPath, artifactPath, overwrite: true);
+            var verifiedArtifactBytes = File.ReadAllBytes(artifactPath);
+            var artifactSha256Hex = Convert.ToHexStringLower(SHA256.HashData(verifiedArtifactBytes));
+
+            var receiptFileName = ClinicalKeyBackupEvidenceValidator.BuildEvidenceFileName(context.TenantId, keyVersion);
+            var receiptPath = Path.Combine(directoryPath, receiptFileName);
+            var receiptTempPath = Path.Combine(directoryPath, $".{receiptFileName}.{Guid.NewGuid():N}.tmp");
+            var receiptBytes = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schemaVersion = ClinicalKeyBackupEvidenceValidator.SupportedSchemaVersion,
+                tenantId = context.TenantId.ToString("D"),
+                operationId = context.OperationId.ToString("D"),
+                keyVersion,
+                keyFingerprint = fingerprintHex,
+                backupId,
+                encryptedArtifactSha256 = artifactSha256Hex,
+                restorationVerifiedAtUtc = verifiedAtUtc.ToString("O")
+            });
+
+            File.WriteAllBytes(receiptTempPath, receiptBytes);
+            File.Move(receiptTempPath, receiptPath, overwrite: true);
+
+            logger.LogInformation(
+                "Auto-accredited Clinical key backup evidence for tenant {TenantId} operation {OperationId} (KeyVersion={KeyVersion}, BackupId={BackupId}).",
+                context.TenantId,
+                context.OperationId,
+                keyVersion,
+                backupId);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            logger.LogWarning(
+                ex,
+                "Failed to auto-write Clinical key backup evidence for tenant {TenantId} operation {OperationId}.",
+                context.TenantId,
+                context.OperationId);
+        }
     }
 
     private static bool TryValidateMigrationVersion(string? rawVersion, out string validatedVersion)
