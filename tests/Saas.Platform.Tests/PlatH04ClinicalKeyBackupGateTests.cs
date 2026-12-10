@@ -229,7 +229,8 @@ public sealed class PlatH04ClinicalKeyBackupGateTests(PostgreSqlFixture fixture)
             AttemptCount: 1,
             InfrastructureResourceRef: infraRef,
             ClinicalMigrationVersion: null,
-            InitialAdminAccountId: null);
+            InitialAdminAccountId: null,
+            KeyEvidenceWriter: new InMemoryKeyEvidenceWriter());
 
         var blockedResult = await disabledHandler.ExecuteAsync(baseContext, ct);
         Assert.Equal(ProvisioningStageOutcomeKind.BackupEvidenceRequired, blockedResult.Outcome);
@@ -904,5 +905,14 @@ public sealed class PlatH04ClinicalKeyBackupGateTests(PostgreSqlFixture fixture)
     private sealed class FixedTimeProvider(DateTimeOffset fixedUtc) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => fixedUtc;
+    }
+
+    private sealed class InMemoryKeyEvidenceWriter : IClinicalKeyEvidenceWriter
+    {
+        public Task<ClinicalKeyEvidencePersistStatus> TryPersistAsync(
+            uint keyVersion,
+            ReadOnlyMemory<byte> fingerprint,
+            CancellationToken cancellationToken)
+            => Task.FromResult(ClinicalKeyEvidencePersistStatus.Persisted);
     }
 }
