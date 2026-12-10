@@ -26,6 +26,8 @@ public sealed class ClinicalPreparationOptions
 
     public string BackupEvidenceDirectory { get; set; } = string.Empty;
 
+    public bool AutoBackupEvidenceEnabled { get; set; }
+
     public ServiceDistributionSecretOptions EncryptionKeySecret { get; set; } = new();
 
     public TimeSpan Deadline => TimeSpan.FromSeconds(DeadlineSeconds);

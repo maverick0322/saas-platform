@@ -178,6 +178,90 @@ public sealed class PlatH04ClinicalKeyBackupGateTests(PostgreSqlFixture fixture)
     }
 
     [Fact]
+    public async Task AutoBackupEvidenceEnabled_GeneratesValidReceiptAndCompletesClinicalPreparation()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var tenantId = Guid.Parse("22222222-3333-4444-8555-666666666666");
+        var operationId = Guid.Parse("bbbbbbbb-cccc-4ddd-8eee-ffffffffffff");
+        var infraRef = $"saas-tenant-databases/{CloudNativePgClusterSpec.BuildClusterName(tenantId)}@11111111-2222-4333-8444-555555555555";
+
+        using var dir = new TempEvidenceDirectory();
+        var clinicalCalls = 0;
+        var clinicalClient = new ScriptedClinicalGrpcClient(req =>
+        {
+            clinicalCalls++;
+            return GrpcProvisioningCallResult<EnsureClinicalTenantReadyResponse>.Success(new EnsureClinicalTenantReadyResponse
+            {
+                TenantId = req.TenantId,
+                OperationId = req.OperationId,
+                ProvisioningRequestId = req.ProvisioningRequestId,
+                InfrastructureResourceRef = req.InfrastructureResourceRef,
+                Status = ClinicalProvisioningStatus.Ready,
+                MigrationVersion = "20261208010101_InitialClinicalSchema",
+                EncryptionKeyVersion = req.EncryptionKeyVersion,
+                EncryptionKeyFingerprint = req.EncryptionKeyFingerprint
+            });
+        });
+
+        // 1. Default AutoBackupEvidenceEnabled = false sigue bloqueando en H-04.
+        var disabledOptions = CreateEnabledClinicalOptions(dir.Path);
+        Assert.False(disabledOptions.AutoBackupEvidenceEnabled);
+        var disabledKeyProvisioner = new ClinicalEncryptionKeyProvisioner(
+            new InMemoryClinicalKeySecretClient(disabledOptions),
+            NullLogger<ClinicalEncryptionKeyProvisioner>.Instance);
+        var disabledHandler = new ClinicalPreparationStageHandler(
+            disabledKeyProvisioner,
+            new ClinicalKeyBackupEvidenceValidator(disabledOptions),
+            clinicalClient,
+            disabledOptions,
+            NullLogger<ClinicalPreparationStageHandler>.Instance);
+
+        var baseContext = new ProvisioningStageContext(
+            OperationId: operationId,
+            TenantId: tenantId,
+            TenantPublicId: "clinica-auto-h04",
+            TenantName: "Clínica Auto H04",
+            ProvisioningRequestId: "req-auto-h04",
+            InitialAdminFullName: "Admin Auto",
+            InitialAdminEmail: "admin@auto.demo",
+            Stage: ProvisioningStage.ClinicalPreparation,
+            RequiresVerification: false,
+            AttemptCount: 1,
+            InfrastructureResourceRef: infraRef,
+            ClinicalMigrationVersion: null,
+            InitialAdminAccountId: null,
+            KeyEvidenceWriter: new InMemoryKeyEvidenceWriter());
+
+        var blockedResult = await disabledHandler.ExecuteAsync(baseContext, ct);
+        Assert.Equal(ProvisioningStageOutcomeKind.BackupEvidenceRequired, blockedResult.Outcome);
+        Assert.Equal("CLINICAL_KEY_BACKUP_REQUIRED", blockedResult.ErrorCode);
+        Assert.Equal(0, clinicalCalls);
+
+        // 2. Con AutoBackupEvidenceEnabled = true escribe artefacto + comprobante y completa ClinicalPreparation.
+        var autoOptions = CreateEnabledClinicalOptions(dir.Path);
+        autoOptions.AutoBackupEvidenceEnabled = true;
+        var autoHandler = new ClinicalPreparationStageHandler(
+            new ClinicalEncryptionKeyProvisioner(
+                new InMemoryClinicalKeySecretClient(autoOptions),
+                NullLogger<ClinicalEncryptionKeyProvisioner>.Instance),
+            new ClinicalKeyBackupEvidenceValidator(autoOptions),
+            clinicalClient,
+            autoOptions,
+            NullLogger<ClinicalPreparationStageHandler>.Instance);
+
+        var completedResult = await autoHandler.ExecuteAsync(baseContext, ct);
+        Assert.Equal(ProvisioningStageOutcomeKind.StageVerified, completedResult.Outcome);
+        Assert.Equal(1, clinicalCalls);
+
+        var expectedReceipt = Path.Combine(
+            dir.Path,
+            ClinicalKeyBackupEvidenceValidator.BuildEvidenceFileName(
+                tenantId,
+                TenantProvisioningOperation.InitialClinicalEncryptionKeyVersion));
+        Assert.True(File.Exists(expectedReceipt));
+    }
+
+    [Fact]
     public async Task BarrierAndControlledResume_BlocksClinicalWithoutReceipt_PreservesState_AndCompletesAfterValidResumption()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -821,5 +905,14 @@ public sealed class PlatH04ClinicalKeyBackupGateTests(PostgreSqlFixture fixture)
     private sealed class FixedTimeProvider(DateTimeOffset fixedUtc) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => fixedUtc;
+    }
+
+    private sealed class InMemoryKeyEvidenceWriter : IClinicalKeyEvidenceWriter
+    {
+        public Task<ClinicalKeyEvidencePersistStatus> TryPersistAsync(
+            uint keyVersion,
+            ReadOnlyMemory<byte> fingerprint,
+            CancellationToken cancellationToken)
+            => Task.FromResult(ClinicalKeyEvidencePersistStatus.Persisted);
     }
 }
